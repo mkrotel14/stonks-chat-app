@@ -29,6 +29,17 @@ pub(super) fn apply(snapshot: &mut AppSnapshot, event: &GatewayEvent) {
         "VoiceChannelLeave" => {
             if let (Some(channel), Some(user)) = (data["id"].as_str(), data["user"].as_str()) {
                 remove(states, channel, user);
+                let local_still_listed = states.iter().any(|state| {
+                    state.id == channel
+                        && state
+                            .participants
+                            .iter()
+                            .any(|entry| entry.id == snapshot.current_user.id)
+                });
+                stonks_core::voice::diagnostics::record(format_args!(
+                    "gateway.voice_leave local_departure={} local_still_listed_in_channel={local_still_listed}",
+                    user == snapshot.current_user.id,
+                ));
             }
         }
         "VoiceChannelMove" => {

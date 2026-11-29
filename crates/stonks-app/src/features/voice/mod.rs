@@ -1,4 +1,5 @@
 //! One audio call per authenticated shell, independent of text navigation.
+mod away_note;
 mod camera;
 mod cues;
 mod dock;
@@ -29,6 +30,9 @@ const SPEAK: u64 = 1 << 31;
 #[derive(Default)]
 pub struct Voice {
     call: Option<Call>,
+    away_editor: Option<away_note::Editor>,
+    away_reader: Option<away_note::Reader>,
+    last_dock_diagnostic: Option<(bool, Option<VoicePhase>, Option<bool>)>,
     listening: listening::Listening,
     participant_volume: Option<roster::VolumePopover>,
     dock_overflow: Option<roster::Overflow>,
@@ -56,10 +60,10 @@ struct Call {
     music: music::session::Music,
 }
 
-#[derive(Clone, Copy)]
 enum Control {
     Mute(bool),
     Deafen(bool),
+    Away(Option<String>, oneshot::Sender<Result<(), VoiceError>>),
 }
 
 impl Voice {
@@ -100,6 +104,7 @@ impl Voice {
             cx.notify();
             return;
         }
+        stonks_core::voice::diagnostics::record(format_args!("call.join_requested"));
         let (music_jobs, music_inbox) = mpsc::channel(1);
         let (music_state, mut music_updates) =
             watch::channel(stonks_core::voice::MusicSnapshot::default());
@@ -188,8 +193,15 @@ impl Voice {
                             .as_ref()
                             .is_some_and(|state| state.phase == VoicePhase::Connected)
                         {
+                            this.away_reader = None;
                             this.participant_volume = None;
                             this.dock_overflow = None;
+                        }
+                        if !snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.muted && s.can_publish_data)
+                        {
+                            this.away_editor = None;
                         }
                         if snapshot.is_none() {
                             this.close_viewer(cx);
@@ -222,6 +234,11 @@ impl Voice {
             }
             let _ = this.update(cx, |this, cx| this.close_viewer(cx));
             let result = worker.await;
+            use stonks_core::voice::diagnostics;
+            diagnostics::record(format_args!(
+                "call.controller_exited outcome={}",
+                result.as_ref().err().map_or("ok", diagnostics::error_kind)
+            ));
             if let Err(error) = &result {
                 eprintln!("voice call: controller ended ({error})");
             }
@@ -274,10 +291,13 @@ impl Voice {
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         self.soundboard = None;
+        self.away_editor = None;
+        self.away_reader = None;
         self.participant_volume = None;
         self.dock_overflow = None;
         self.close_viewer(cx);
         if let Some(call) = &mut self.call {
+            stonks_core::voice::diagnostics::record(format_args!("call.reset_requested"));
             call.hidden = true;
             call.music.reset_card();
             call.camera.clear_setup(cx);
@@ -287,6 +307,8 @@ impl Voice {
     }
 
     fn leave(&mut self, cx: &mut Context<Self>) {
+        self.away_editor = None;
+        self.away_reader = None;
         self.participant_volume = None;
         self.dock_overflow = None;
         self.close_viewer(cx);
@@ -294,6 +316,7 @@ impl Voice {
             call.camera.clear_setup(cx);
             call.music.reset_card();
             if let Some(stop) = call.stop.take() {
+                stonks_core::voice::diagnostics::record(format_args!("call.leave_requested"));
                 let _ = stop.send(());
             }
         }
@@ -373,6 +396,7 @@ async fn run(
     let cues = cues::player(preferences.path);
     let mut established = false;
     let mut explicit_leave = false;
+    let mut has_away_note = false;
     let result = async {
         let mut playing = FuturesUnordered::new();
         let screens = screens::run(&room, screen, &cues);
@@ -392,6 +416,12 @@ async fn run(
                 return Err(current.error.unwrap_or(VoiceError::Disconnected));
             }
             require_live(&manager, &id, can_speak)?;
+            if has_away_note && !current.muted && current.can_publish_data
+                && room.set_away_note(None).await.is_ok()
+            {
+                has_away_note = false;
+                continue;
+            }
             let connected = matches!(current.phase, VoicePhase::Connected | VoicePhase::Reconnecting);
             if updates.send(Some(current)).is_err() {
                 return Ok(());
@@ -445,12 +475,25 @@ async fn run(
                                 return Ok(());
                             }
                             result = async {
-                                match command {
-                                    Control::Mute(muted) => room.set_muted(muted).await,
-                                    Control::Deafen(deafened) => room.set_deafened(deafened).await,
+                                match &command {
+                                    Control::Mute(muted) => room.set_muted(*muted).await,
+                                    Control::Deafen(deafened) => room.set_deafened(*deafened).await,
+                                    Control::Away(note, _) => {
+                                        if !before.can_publish_data || !before.muted || before.phase != VoicePhase::Connected {
+                                            return Err(VoiceError::AwayNotePublish);
+                                        }
+                                        room.set_away_note(note.clone()).await
+                                    }
                                 }
                             } => result,
                         };
+                        if let Control::Away(note, reply) = command {
+                            if result.is_ok() {
+                                has_away_note = note.is_some();
+                            }
+                            let _ = reply.send(result.map(|_| ()));
+                            continue;
+                        }
                         // LiveKit can revoke publish independently of Stoat. Its snapshot
                         // disables unmute; a click racing that update is harmless.
                         match result {
@@ -470,6 +513,10 @@ async fn run(
         }
     }
     .await;
+    stonks_core::voice::diagnostics::record(format_args!(
+        "call.snapshot_cleared explicit_leave={explicit_leave} established={established} outcome={}",
+        result.as_ref().err().map_or("ok", stonks_core::voice::diagnostics::error_kind),
+    ));
     // Clear the visible state before awaiting room and audio teardown.
     let _ = updates.send(None);
     drop(control_cues);
@@ -478,6 +525,9 @@ async fn run(
     }
     // Core has no setter for a changed Speak grant. Close instead of retaining
     // a stale publishing grant; the user can rejoin in listen-only mode.
+    if has_away_note && room.snapshot().can_publish_data {
+        let _ = room.set_away_note(None).await;
+    }
     result.and(room.leave().await)
 }
 

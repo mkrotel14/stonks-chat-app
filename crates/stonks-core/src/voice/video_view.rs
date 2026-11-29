@@ -24,6 +24,18 @@ pub struct VideoFrame {
 
 pub(super) type FrameSender = watch::Sender<Option<Arc<VideoFrame>>>;
 
+fn preferred_video<K: Ord>(publications: impl Iterator<Item = (bool, K)>) -> Option<(bool, K)> {
+    // Prefer a live publication, but keep a subscription through a mute when
+    // there is no live alternative. The decoder stays stopped until unmute.
+    publications.min()
+}
+
+fn subscription_update(wanted: bool, desired: bool, attached: bool) -> Option<bool> {
+    // An SFU response to an earlier subscribe can attach a track after local
+    // intent has already been cleared. Retire that track too.
+    (wanted != desired || (!wanted && attached)).then_some(wanted)
+}
+
 pub(super) struct Viewing {
     pub target: Option<String>,
     state: FrameSender,
@@ -42,23 +54,45 @@ impl Viewing {
     }
 
     pub async fn reconcile(&mut self, room: &Room, connected: bool) {
+        self.reconcile_published(room, connected, None).await;
+    }
+
+    pub async fn reconcile_published(
+        &mut self,
+        room: &Room,
+        connected: bool,
+        published: Option<&TrackSid>,
+    ) {
         let mut next = None;
         for participant in room.remote_participants().into_values() {
             let id = participant.identity().to_string();
-            let mut videos: Vec<_> = participant
-                .track_publications()
-                .into_values()
-                .filter(|p| p.source() == self.source && p.kind() == TrackKind::Video)
-                .collect();
-            videos.sort_by_key(|p| p.sid().to_string());
-            for (index, p) in videos.into_iter().enumerate() {
-                let wanted = connected && index == 0 && self.target.as_deref() == Some(id.as_str());
-                if p.is_desired() != wanted {
-                    p.set_subscribed(wanted);
+            let publications = participant.track_publications();
+            let videos = publications
+                .values()
+                .filter(|p| p.source() == self.source && p.kind() == TrackKind::Video);
+            let selected = if connected && self.target.as_deref() == Some(id.as_str()) {
+                preferred_video(videos.clone().map(|p| (p.is_muted(), p.sid())))
+            } else {
+                None
+            };
+            for p in videos {
+                let sid = p.sid();
+                let wanted = selected
+                    .as_ref()
+                    .is_some_and(|(_, selected)| selected == &sid);
+                let track = p.track();
+                // On TrackPublished the signaling callback is wired. Reassert
+                // intent if an earlier scan raced ahead of that callback.
+                if wanted && track.is_none() && published == Some(&sid) {
+                    p.set_subscribed(true);
+                } else if let Some(subscribed) =
+                    subscription_update(wanted, p.is_desired(), track.is_some())
+                {
+                    p.set_subscribed(subscribed);
                 }
                 if wanted && !p.is_muted() {
-                    if let Some(RemoteTrack::Video(track)) = p.track() {
-                        next = Some((id.clone(), p.sid(), track));
+                    if let Some(RemoteTrack::Video(track)) = track {
+                        next = Some((id.clone(), sid, track));
                     }
                 }
             }
@@ -75,11 +109,16 @@ impl Viewing {
         self.stop().await;
         if let Some((id, sid, track)) = next {
             let track_sid = sid.to_string();
+            let source = self.source;
+            super::diagnostics::record(format_args!("video.sink_attached source={source:?}"));
             let state = self.state.clone();
+            // Attach the sink during reconciliation, not when the decoder task
+            // eventually gets polled. A quiet screen may produce few frames.
+            let mut stream = NativeVideoStream::new(track.rtc_track());
             self.task = Some((
                 sid,
                 tokio::spawn(async move {
-                    let mut stream = NativeVideoStream::new(track.rtc_track());
+                    let mut first = true;
                     while let Some(frame) = stream.next().await {
                         let (width, height) = (frame.buffer.width(), frame.buffer.height());
                         if !(2..=8192).contains(&width) || !(2..=8192).contains(&height) {
@@ -104,6 +143,12 @@ impl Viewing {
                             VideoRotation::VideoRotation180 => 180,
                             VideoRotation::VideoRotation270 => 270,
                         };
+                        if first {
+                            super::diagnostics::record(format_args!(
+                                "video.first_frame source={source:?}"
+                            ));
+                            first = false;
+                        }
                         state.send_replace(Some(Arc::new(VideoFrame {
                             participant_id: id.clone(),
                             track_sid: track_sid.clone(),
@@ -113,6 +158,10 @@ impl Viewing {
                             rgba: rgba.into(),
                         })));
                     }
+                    super::diagnostics::record(format_args!(
+                        "video.stream_ended source={source:?} received_frame={}",
+                        !first
+                    ));
                     state.send_replace(None);
                 }),
             ));
@@ -135,5 +184,35 @@ impl Drop for Viewing {
         if let Some((_, task)) = self.task.take() {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{preferred_video, subscription_update};
+
+    #[test]
+    fn muted_publication_does_not_hide_a_live_sibling() {
+        let videos = [(false, "TR_c"), (true, "TR_a"), (false, "TR_b")];
+        assert_eq!(preferred_video(videos.into_iter()), Some((false, "TR_b")));
+        assert_eq!(
+            preferred_video(videos.into_iter().rev()),
+            Some((false, "TR_b"))
+        );
+        assert_eq!(
+            preferred_video([(true, "TR_a")].into_iter()),
+            Some((true, "TR_a"))
+        );
+        assert_eq!(preferred_video::<&str>(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn stale_attachment_is_released_even_after_intent_was_cleared() {
+        assert_eq!(subscription_update(false, false, true), Some(false));
+        assert_eq!(subscription_update(false, true, false), Some(false));
+        assert_eq!(subscription_update(false, false, false), None);
+        assert_eq!(subscription_update(true, false, false), Some(true));
+        assert_eq!(subscription_update(true, true, false), None);
+        assert_eq!(subscription_update(true, true, true), None);
     }
 }

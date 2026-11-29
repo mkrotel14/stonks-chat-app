@@ -5,7 +5,10 @@ use stonks_core::{
     preferences::VideoQuality,
     voice::devices::{self, Device, DiscoveryError, Kind},
 };
-use stonks_ui::{components::UiRange, icons::Icon};
+use stonks_ui::{
+    components::{Feedback, FeedbackTone, UiRange},
+    icons::Icon,
+};
 
 #[derive(Default)]
 pub(super) struct VoiceFields {
@@ -13,6 +16,65 @@ pub(super) struct VoiceFields {
     scan: Option<Task<()>>,
     fields: [disclosure::Disclosure; 6],
     ranges: Vec<(Entity<SliderState>, Subscription)>,
+    log_export: Option<Task<()>>,
+    log_export_outcome: Option<LogExportOutcome>,
+}
+
+#[derive(Clone, Copy)]
+enum LogExportOutcome {
+    Saved,
+    PickerFailed,
+    WriteFailed,
+}
+
+impl LogExportOutcome {
+    fn feedback(self, theme: &Theme) -> Feedback {
+        let (tone, message) = match self {
+            Self::Saved => (FeedbackTone::Success, "exportLogsSaved"),
+            Self::PickerFailed => (FeedbackTone::Error, "exportLogsPickerFailed"),
+            Self::WriteFailed => (FeedbackTone::Error, "exportLogsWriteFailed"),
+        };
+        Feedback::new(*theme, tone, t(&key(message)))
+    }
+}
+
+impl VoiceFields {
+    fn export_logs(&mut self, cx: &mut Context<State>) {
+        if self.log_export.is_some() {
+            return;
+        }
+        let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let directory = std::env::var_os(home_var)
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()));
+        let selected = cx.prompt_for_new_path(&directory, Some("stonks-voice-logs.txt"));
+        let background = cx.background_executor().clone();
+        self.log_export_outcome = None;
+        self.log_export = Some(cx.spawn(async move |this, cx| {
+            let outcome = match selected.await {
+                Ok(Ok(Some(path))) => Some(
+                    background
+                        .spawn(async move {
+                            let logs = stonks_core::voice::diagnostics::export();
+                            match std::fs::write(path, logs) {
+                                Ok(()) => LogExportOutcome::Saved,
+                                Err(_) => LogExportOutcome::WriteFailed,
+                            }
+                        })
+                        .await,
+                ),
+                Ok(Ok(None)) => None,
+                _ => Some(LogExportOutcome::PickerFailed),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.voice.log_export = None;
+                this.voice.log_export_outcome = outcome;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
 }
 
 fn scan(cx: &mut Context<State>) -> Task<()> {
@@ -275,6 +337,34 @@ pub(super) fn render(
                     Change::ScreenShareAudio,
                     cx,
                 )),
+        )
+        .child(diagnostics_section(&state.voice, theme, cx))
+}
+
+fn diagnostics_section(voice: &VoiceFields, theme: &Theme, cx: &Context<State>) -> Div {
+    let weak = cx.entity().downgrade();
+    let exporting = voice.log_export.is_some();
+    settings_section(theme, &t(&key("diagnostics")))
+        .child(settings_row(
+            theme,
+            &t(&key("diagnosticsLogs")),
+            &t(&key("exportLogsDescription")),
+            Button::new("export-voice-logs", *theme)
+                .variant(ButtonVariant::Secondary)
+                .label(t(&key(if exporting {
+                    "exportingLogs"
+                } else {
+                    "exportLogs"
+                })))
+                .disabled(exporting)
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |state, cx| state.voice.export_logs(cx));
+                }),
+        ))
+        .children(
+            voice
+                .log_export_outcome
+                .map(|outcome| outcome.feedback(theme)),
         )
 }
 

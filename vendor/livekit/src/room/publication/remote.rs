@@ -78,7 +78,10 @@ impl RemoteTrackPublication {
         Self {
             inner: super::new_inner(info, track.map(Into::into)),
             remote: Arc::new(RemoteInner {
-                info: RwLock::new(RemoteInfo { subscribed: auto_subscribe, allowed: true }),
+                info: RwLock::new(RemoteInfo {
+                    subscribed: auto_subscribe,
+                    allowed: true,
+                }),
                 events: Default::default(),
             }),
         }
@@ -117,8 +120,12 @@ impl RemoteTrackPublication {
 
     pub(crate) fn emit_subscription_update(&self, old_subscription_state: SubscriptionStatus) {
         if old_subscription_state != self.subscription_status() {
-            if let Some(subscription_status_changed) =
-                self.remote.events.subscription_status_changed.lock().as_ref()
+            if let Some(subscription_status_changed) = self
+                .remote
+                .events
+                .subscription_status_changed
+                .lock()
+                .as_ref()
             {
                 subscription_status_changed(
                     self.clone(),
@@ -149,7 +156,11 @@ impl RemoteTrackPublication {
     }
 
     pub(crate) fn update_info(&self, new_info: proto::TrackInfo) {
-        super::update_info(&self.inner, &TrackPublication::Remote(self.clone()), new_info.clone());
+        super::update_info(
+            &self.inner,
+            &TrackPublication::Remote(self.clone()),
+            new_info.clone(),
+        );
 
         let mut info = self.inner.info.write();
         let muted = info.muted;
@@ -252,8 +263,12 @@ impl RemoteTrackPublication {
         }
 
         // Request to send an update to the SFU
-        if let Some(subscription_update_needed) =
-            self.remote.events.subscription_update_needed.lock().as_ref()
+        if let Some(subscription_update_needed) = self
+            .remote
+            .events
+            .subscription_update_needed
+            .lock()
+            .as_ref()
         {
             subscription_update_needed(self.clone(), subscribed);
         }
@@ -281,12 +296,13 @@ impl RemoteTrackPublication {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        if self.is_subscribed() && enabled != self.is_enabled() {
-            let track = self.track().unwrap();
-            if self.is_enabled() {
-                track.disable();
-            } else {
+        // A remote departure can detach the track while the app reconciles playback.
+        let Some(track) = self.track() else { return };
+        if enabled != track.is_enabled() {
+            if enabled {
                 track.enable();
+            } else {
+                track.disable();
             }
 
             // Request to send an update to the SFU
@@ -377,7 +393,12 @@ impl RemoteTrackPublication {
     }
 
     pub fn track(&self) -> Option<RemoteTrack> {
-        self.inner.info.read().track.clone().map(|track| track.try_into().unwrap())
+        self.inner
+            .info
+            .read()
+            .track
+            .clone()
+            .map(|track| track.try_into().unwrap())
     }
 
     pub fn mime_type(&self) -> String {

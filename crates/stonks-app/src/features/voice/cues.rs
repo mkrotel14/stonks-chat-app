@@ -364,6 +364,8 @@ mod tests {
             error: None,
             remote_participants: Default::default(),
             active_speakers: Default::default(),
+            can_publish_data: false,
+            away_notes: Default::default(),
         };
         let muted = VoiceSnapshot {
             muted: true,

@@ -5,7 +5,7 @@ use gpui_kit::*;
 use stonks_core::voice::{VideoFrame, VoiceSession};
 use tokio::sync::{mpsc, watch};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Screen,
     Camera,
@@ -136,9 +136,20 @@ pub(super) async fn run(room: &VoiceSession, mut commands: mpsc::UnboundedReceiv
                 if let Some(previous) = active.take().filter(|prev| prev.kind != request.kind) {
                     select(room, previous.kind, None).await;
                 }
-                if select(room, request.kind, Some(request.participant.clone())).await {
+                let accepted = select(room, request.kind, Some(request.participant.clone())).await;
+                stonks_core::voice::diagnostics::record(format_args!(
+                    "video.viewer_selection kind={:?} accepted={accepted}", request.kind
+                ));
+                if accepted {
                     // Reconcile clears the previous track before acknowledging a switch.
+                    // The selected track may already have a frame whose notification was
+                    // consumed by the previous viewer (or while there was no viewer).
                     update_audio(&request, audio.borrow_and_update().as_deref());
+                    let frames = match request.kind {
+                        Kind::Screen => &mut screen,
+                        Kind::Camera => &mut camera,
+                    };
+                    deliver_latest(Some(&request), request.kind, frames);
                     active = Some(request);
                 } else {
                     active = None;
@@ -158,11 +169,11 @@ pub(super) async fn run(room: &VoiceSession, mut commands: mpsc::UnboundedReceiv
             }
             changed = screen.changed() => {
                 if changed.is_err() { break; }
-                deliver(active.as_ref(), Kind::Screen, screen.borrow_and_update().clone());
+                deliver_latest(active.as_ref(), Kind::Screen, &mut screen);
             }
             changed = camera.changed() => {
                 if changed.is_err() { break; }
-                deliver(active.as_ref(), Kind::Camera, camera.borrow_and_update().clone());
+                deliver_latest(active.as_ref(), Kind::Camera, &mut camera);
             }
         }
     }
@@ -181,6 +192,15 @@ async fn select(room: &VoiceSession, kind: Kind, target: Option<String>) -> bool
         Kind::Screen => room.set_screen_view(target).await.is_ok(),
         Kind::Camera => room.set_camera_view(target).await.is_ok(),
     }
+}
+
+fn deliver_latest(
+    active: Option<&View>,
+    kind: Kind,
+    frames: &mut watch::Receiver<Option<std::sync::Arc<VideoFrame>>>,
+) {
+    let frame = frames.borrow_and_update().clone();
+    deliver(active, kind, frame);
 }
 
 fn deliver(active: Option<&View>, kind: Kind, frame: Option<std::sync::Arc<VideoFrame>>) {
@@ -254,6 +274,35 @@ mod tests {
         assert!(rx.borrow().is_some());
         deliver(Some(&viewer), Kind::Camera, None);
         assert!(rx.borrow().is_none());
+    }
+
+    #[test]
+    fn newly_selected_viewer_gets_the_retained_frame_without_another_change() {
+        use super::{deliver_latest, viewer::FrameFeed, Kind, View};
+        let (feed, rx) = FrameFeed::channel();
+        let mut viewer = View {
+            participant: "other".into(),
+            kind: Kind::Screen,
+            feed,
+            audio_present: tokio::sync::watch::channel(false).0,
+        };
+        let (producer, mut frames) = tokio::sync::watch::channel(None);
+        producer.send_replace(Some(std::sync::Arc::new(VideoFrame {
+            participant_id: "peer".into(),
+            track_sid: "track".into(),
+            width: 1,
+            height: 1,
+            rotation_degrees: 0,
+            rgba: vec![1, 2, 3, 255].into(),
+        })));
+        assert!(frames.has_changed().unwrap());
+        deliver_latest(None, Kind::Screen, &mut frames);
+        assert!(!frames.has_changed().unwrap());
+        deliver_latest(Some(&viewer), Kind::Screen, &mut frames);
+        assert!(rx.borrow().is_none());
+        viewer.participant = "peer".into();
+        deliver_latest(Some(&viewer), Kind::Screen, &mut frames);
+        assert!(rx.borrow().is_some());
     }
 
     #[test]

@@ -61,6 +61,27 @@ impl Voice {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let music = self.music_card(snapshot, images, window, cx);
+        let visible_call = self
+            .call
+            .as_ref()
+            .filter(|call| !call.hidden && call.stop.is_some());
+        let phase = visible_call.and_then(|call| call.snapshot.as_ref().map(|state| state.phase));
+        let gateway_lists_self = snapshot.map(|snapshot| {
+            snapshot.voice_states.iter().any(|state| {
+                visible_call.is_none_or(|call| state.id == call.id)
+                    && state
+                        .participants
+                        .iter()
+                        .any(|peer| peer.id == snapshot.current_user.id)
+            })
+        });
+        let dock_visible = visible_call.is_some() && phase != Some(VoicePhase::Disconnected);
+        let diagnostic = (dock_visible, phase, gateway_lists_self);
+        if self.last_dock_diagnostic.replace(diagnostic) != Some(diagnostic) {
+            stonks_core::voice::diagnostics::record(format_args!(
+                "ui.voice_card visible={dock_visible} local_phase={phase:?} gateway_lists_self={gateway_lists_self:?}"
+            ));
+        }
         if self.quick_sounds_open()
             && !self
                 .roster_state()
@@ -179,7 +200,7 @@ impl Voice {
             }),
             muted,
         )
-        .disabled(disabled || deafened || !state.is_some_and(|state| state.can_speak))
+        .disabled(disabled || !state.is_some_and(|state| state.can_speak))
         .on_click(cx.listener(move |this, _, _, _| this.control(Control::Mute(next_mute))));
         let deafen = control(
             "voice-deafen",
@@ -197,6 +218,8 @@ impl Voice {
         )
         .disabled(disabled)
         .on_click(cx.listener(move |this, _, _, _| this.control(Control::Deafen(!deafened))));
+
+        let away_editor = self.render_away_editor(theme, cx);
         let leave = control(
             "voice-leave",
             Icon::PhoneOff,
@@ -595,6 +618,7 @@ impl Voice {
                     .child(sounds),
             );
         }
+        dock = dock.children(away_editor);
         Some(if floating {
             dock
         } else {
@@ -612,11 +636,11 @@ impl Voice {
     }
 
     pub fn error_notice(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        // A disconnected or failed-to-close room is not a failed join.
+        // A clean user-initiated leave does not set an error.
         let error = self
             .error
             .as_ref()
-            .filter(|error| !matches!(error, VoiceError::Disconnected | VoiceError::Close))?;
+            .filter(|error| !matches!(error, VoiceError::Close))?;
         let theme = Theme::current(cx);
         Some(
             div()
@@ -708,7 +732,7 @@ impl Voice {
         };
         let command = if deafen {
             Control::Deafen(!state.deafened)
-        } else if state.can_speak && !state.deafened {
+        } else if state.can_speak {
             Control::Mute(!state.muted)
         } else {
             return false;
@@ -741,6 +765,18 @@ fn localized(is_pt_br: bool, en: &str, pt_br: &str) -> String {
 
 fn error_label(error: &VoiceError, pt_br: bool) -> String {
     match error {
+        VoiceError::RoomDisconnected(reason) => {
+            format!("{} ({reason})", t("voice.disconnected"))
+        }
+        VoiceError::Disconnected => t("voice.disconnected"),
+        VoiceError::RoomWorkerFailed => localized(
+            pt_br,
+            "The local voice worker stopped unexpectedly.",
+            "O processamento local da chamada parou inesperadamente.",
+        ),
+        VoiceError::AwayNotePublish
+        | VoiceError::InvalidAwayNote
+        | VoiceError::DataPublishDenied => t("voice.awayNoteFailed"),
         VoiceError::ConnectDenied => localized(
             pt_br,
             "Voice access is unavailable for this channel.",

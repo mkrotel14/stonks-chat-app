@@ -444,6 +444,8 @@ mod tests {
             error: None,
             remote_participants: Default::default(),
             active_speakers: Default::default(),
+            can_publish_data: false,
+            away_notes: Default::default(),
         };
         assert_eq!(check_state(&state), Ok(()));
         state.deafened = true;

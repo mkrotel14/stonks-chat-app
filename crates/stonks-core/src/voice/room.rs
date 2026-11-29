@@ -1,4 +1,6 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+
+use futures_util::FutureExt;
 
 use livekit::{
     options::TrackPublishOptions,
@@ -19,12 +21,13 @@ use crate::http::{AuthenticatedContext, ContextError, HttpPolicy};
 use super::{
     apply_control,
     audio::{self, Capture},
+    away_note::{self, Packet as NotePacket},
     camera, credentials,
     listening::RemoteGain,
     music,
     presence::Presence,
-    screen, soundboard, Command, VoiceError, VoiceJoinRequest, VoiceListeningGains, VoicePhase,
-    VoicePresence, VoiceSnapshot,
+    screen, soundboard, Command, Operation, VoiceError, VoiceJoinRequest, VoiceListeningGains,
+    VoicePhase, VoicePresence, VoiceSnapshot,
 };
 
 pub(super) struct SoundboardStartup {
@@ -118,6 +121,7 @@ pub(super) async fn run(
     };
     let mut state = state_tx.borrow().clone();
     state.set_phase(VoicePhase::Connected);
+    state.can_publish_data = away_note::can_publish(&room);
     state.can_speak = capture.is_some();
     state.muted = !state.can_speak;
     update_microphone(&state, microphone.as_ref(), capture.as_ref());
@@ -146,7 +150,10 @@ pub(super) async fn run(
         music_cancel.clone(),
     ));
     let mut sound_jobs = JoinSet::new();
-    let result = if ready.send(Ok(())).is_err() {
+    // Preserve room ownership across an event-handler panic so we can close
+    // the server session and publish a terminal snapshot instead of vanishing.
+    let result = AssertUnwindSafe(async {
+    if ready.send(Ok(())).is_err() {
         Ok(())
     } else {
         sound_jobs.spawn(soundboard::run(
@@ -162,8 +169,21 @@ pub(super) async fn run(
                 biased;
                 _ = &mut scope_end => break Err(cancelled),
                 command = commands.recv() => {
-                    let Some((control, reply)) = command else { break Ok(()); };
+                    let Some((operation, reply)) = command else { break Ok(()); };
                     if reply.is_closed() { continue; }
+                    let control = match operation {
+                        Operation::Audio(control) => control,
+                        Operation::AwayNote(note) => {
+                            let result = away_note::publish(&room, state.phase, NotePacket::Set(note.as_deref()), None).await.map(|()| {
+                                if away_note::update(&mut state, &local_id, note.as_deref()) {
+                                    state_tx.send_replace(state.clone());
+                                }
+                                state.clone()
+                            });
+                            let _ = reply.send(result);
+                            continue;
+                        }
+                    };
                     let result = apply_control(&mut state, control).map(|()| {
                         if state.effectively_muted() {
                             state.active_speakers.remove(&local_id);
@@ -232,19 +252,23 @@ pub(super) async fn run(
                 event = events.recv() => {
                     match event {
                         None => {
+                            super::diagnostics::record(format_args!("livekit.event_stream_closed"));
                             eprintln!("voice room: LiveKit event stream closed");
                             break Err(VoiceError::Disconnected);
                         }
                         Some(RoomEvent::Disconnected { reason }) => {
+                            super::diagnostics::record(format_args!("livekit.disconnected reason={reason:?}"));
                             eprintln!("voice room: LiveKit disconnected ({reason:?})");
-                            break Err(VoiceError::Disconnected);
+                            break Err(VoiceError::RoomDisconnected(format!("{reason:?}")));
                         }
                         Some(RoomEvent::Connected { participants_with_tracks }) => {
+                            super::diagnostics::record(format_args!("livekit.connected peers={}", participants_with_tracks.len()));
                             // Use the ordered event baseline: the live room map may already
                             // include joins whose events are still in this queue.
                             presence.seed(participants_with_tracks.into_iter().map(|(p, _)| p.identity().to_string()), &local_id);
                         }
                         Some(RoomEvent::Reconnecting) => {
+                            super::diagnostics::record(format_args!("livekit.reconnecting"));
                             presence.set_live(false);
                             state.set_phase(VoicePhase::Reconnecting);
                             screen.sharing.stop(None);
@@ -257,9 +281,12 @@ pub(super) async fn run(
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
                         }
                         Some(RoomEvent::Reconnected) => {
+                            super::diagnostics::record(format_args!("livekit.reconnected"));
                             presence.set_live(true);
                             state.set_phase(VoicePhase::Connected);
                             state.remote_participants = remote_participant_ids(&room);
+                            state.away_notes.retain(|id, _| id == &local_id || state.remote_participants.contains(id));
+                            state.can_publish_data = away_note::can_publish(&room);
                             screen.viewing.reconcile(&room, true).await;
                             camera.viewing.reconcile(&room, true).await;
                             if !grant_allows_microphone(room.local_participant().permission().as_ref()) {
@@ -268,6 +295,29 @@ pub(super) async fn run(
                             update_microphone(&state, microphone.as_ref(), capture.as_ref());
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
                             state_tx.send_replace(state.clone());
+                            away_note::resync(&room, &state, &local_id).await;
+                        }
+                        Some(RoomEvent::DataReceived {
+                            topic, participant: Some(participant),
+                            payload, kind: DataPacketKind::Reliable,
+                        }) if topic.as_deref() == Some(away_note::TOPIC) => {
+                            let identity = participant.identity();
+                            // Ignore queued packets from a participant who has left or been replaced.
+                            if !room.remote_participants().get(&identity).is_some_and(|current| current.sid() == participant.sid()) {
+                                continue;
+                            }
+                            match NotePacket::decode(&payload) {
+                                Some(NotePacket::Set(note)) => {
+                                    if away_note::update(&mut state, &identity.to_string(), note) {
+                                        state_tx.send_replace(state.clone());
+                                    }
+                                }
+                                Some(NotePacket::Sync) => {
+                                    let note = state.away_notes.get(&local_id).map(String::as_str);
+                                    let _ = away_note::publish(&room, state.phase, NotePacket::Set(note), Some(identity)).await;
+                                }
+                                None => {}
+                            }
                         }
                         Some(RoomEvent::ActiveSpeakersChanged { speakers }) if state.phase == VoicePhase::Connected => {
                             let locally_muted = state.effectively_muted();
@@ -287,6 +337,9 @@ pub(super) async fn run(
                             if let Some(event) = presence.update(participant.identity().to_string(), &local_id, true) {
                                 let _ = presence_tx.try_send(event);
                             }
+                            if let Some(note) = state.away_notes.get(&local_id) {
+                                let _ = away_note::publish(&room, state.phase, NotePacket::Set(Some(note)), Some(participant.identity())).await;
+                            }
                         }
                         Some(RoomEvent::ParticipantDisconnected(participant)) => {
                             if let Some(event) = presence.update(participant.identity().to_string(), &local_id, false) {
@@ -295,12 +348,23 @@ pub(super) async fn run(
                             screen.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
                             camera.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
                             let membership_changed = refresh_remote_participants(&room, &mut state);
-                            if state.active_speakers.remove(&participant.identity().to_string()) || membership_changed {
+                            let id = participant.identity().to_string();
+                            let note_removed = away_note::update(&mut state, &id, None);
+                            super::diagnostics::record(format_args!("livekit.peer_left phase={:?} remaining_peers={}", state.phase, state.remote_participants.len()));
+                            if state.active_speakers.remove(&id) || membership_changed || note_removed {
                                 state_tx.send_replace(state.clone());
                             }
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
                         }
                         Some(RoomEvent::ParticipantPermissionChanged { participant: Participant::Local(_), permission }) => {
+                            let had_data_grant = state.can_publish_data;
+                            state.can_publish_data = state.phase == VoicePhase::Connected && away_note::can_publish(&room);
+                            if state.can_publish_data != had_data_grant {
+                                state_tx.send_replace(state.clone());
+                                if state.can_publish_data {
+                                    away_note::resync(&room, &state, &local_id).await;
+                                }
+                            }
                             screen.sharing.check_grant(permission.as_ref());
                             if !camera::allows_camera(permission.as_ref()) { camera.stop(None); }
                             if !grant_allows_microphone(permission.as_ref()) {
@@ -310,6 +374,9 @@ pub(super) async fn run(
                             }
                         }
                         Some(RoomEvent::TrackPublished { publication, participant }) => {
+                            if publication.kind() == TrackKind::Video {
+                                super::diagnostics::record(format_args!("video.track_published source={:?} muted={}", publication.source(), publication.is_muted()));
+                            }
                             if publication.kind() == TrackKind::Audio {
                                 let selected = screen.viewing.target.as_deref()
                                     .is_some_and(|id| id == participant.identity().to_string());
@@ -322,11 +389,17 @@ pub(super) async fn run(
                                 ));
                             }
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
-                            screen.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
-                            camera.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
+                            let connected = state.phase == VoicePhase::Connected;
+                            let sid = publication.sid();
+                            screen.viewing.reconcile_published(&room, connected, Some(&sid)).await;
+                            camera.viewing.reconcile_published(&room, connected, Some(&sid)).await;
                         }
-                        Some(RoomEvent::TrackSubscribed { .. } | RoomEvent::TrackUnsubscribed { .. }
-                            | RoomEvent::TrackUnpublished { .. }) => {
+                        Some(RoomEvent::TrackSubscribed { publication, .. }
+                            | RoomEvent::TrackUnsubscribed { publication, .. }
+                            | RoomEvent::TrackUnpublished { publication, .. }) => {
+                            if publication.kind() == TrackKind::Video {
+                                super::diagnostics::record(format_args!("video.track_update source={:?} attached={}", publication.source(), publication.track().is_some()));
+                            }
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
                             screen.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
                             camera.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
@@ -360,7 +433,18 @@ pub(super) async fn run(
                 () = playback.reap(), if !playback.jobs.is_empty() => {}
             }
         }
-    };
+    }
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or(Err(VoiceError::RoomWorkerFailed));
+    super::diagnostics::record(format_args!(
+        "livekit.worker_exited outcome={}",
+        result
+            .as_ref()
+            .err()
+            .map_or("ok", super::diagnostics::error_kind)
+    ));
     drop(presence_tx);
     state.set_phase(VoicePhase::Disconnected);
     state.error = result.as_ref().err().cloned();
@@ -655,6 +739,8 @@ mod tests {
             error: None,
             remote_participants: Default::default(),
             active_speakers: ["local".into(), "peer".into()].into(),
+            can_publish_data: false,
+            away_notes: Default::default(),
         };
         microphone_failed(&mut state, &mut None, &mut None, "local");
         assert_eq!(state.phase, VoicePhase::Connected);

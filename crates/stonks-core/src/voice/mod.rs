@@ -1,10 +1,12 @@
 //! Native Stoat voice transport with PipeWire on Linux and WASAPI on Windows.
 #[cfg_attr(target_os = "windows", path = "windows_audio.rs")]
 mod audio;
+mod away_note;
 pub mod camera;
 mod credentials;
 #[cfg_attr(target_os = "windows", path = "windows_devices.rs")]
 pub mod devices;
+pub mod diagnostics;
 mod listening;
 pub mod music;
 pub use listening::VoiceListeningGains;
@@ -20,7 +22,13 @@ mod soundboard;
 use crate::soundboard::{validate_id, SoundboardError, SoundboardStore};
 pub use soundboard::{preview_soundboard_clip, JoinSoundOptions, SOUNDBOARD_CAPACITY};
 
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
+
+pub const AWAY_NOTE_MAX_CHARS: usize = 20;
 
 use tokio::{
     sync::{mpsc, oneshot, watch, Semaphore},
@@ -86,6 +94,10 @@ pub struct VoiceSnapshot {
     pub remote_participants: BTreeSet<String>,
     /// LiveKit identities in the latest active-speaker snapshot for this room.
     pub active_speakers: BTreeSet<String>,
+    /// Whether this connected session can publish LiveKit participant data.
+    pub can_publish_data: bool,
+    /// Notes in this room, keyed by LiveKit identity (including the local user).
+    pub away_notes: BTreeMap<String, String>,
 }
 
 impl VoiceSnapshot {
@@ -96,13 +108,17 @@ impl VoiceSnapshot {
     fn set_phase(&mut self, phase: VoicePhase) {
         self.phase = phase;
         self.active_speakers.clear();
+        if phase != VoicePhase::Connected {
+            self.can_publish_data = false;
+        }
         if phase == VoicePhase::Disconnected {
             self.remote_participants.clear();
+            self.away_notes.clear();
         }
     }
 
     pub fn effectively_muted(&self) -> bool {
-        !self.can_speak || self.muted || self.deafened || self.phase != VoicePhase::Connected
+        !self.can_speak || self.muted || self.phase != VoicePhase::Connected
     }
 }
 
@@ -111,12 +127,17 @@ pub enum VoiceError {
     InvalidChannel,
     ConnectDenied,
     SpeakDenied,
+    DataPublishDenied,
+    InvalidAwayNote,
+    AwayNotePublish,
     Authentication(ContextError),
     Credentials(String),
     Connection,
     Publish,
     Capture,
     Playback,
+    RoomDisconnected(String),
+    RoomWorkerFailed,
     Disconnected,
     Close,
 }
@@ -124,15 +145,24 @@ pub enum VoiceError {
 impl fmt::Display for VoiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::RoomDisconnected(reason) => return write!(f, "LiveKit disconnected ({reason})."),
             Self::InvalidChannel => "Choose a voice channel first.",
             Self::ConnectDenied => "You do not have permission to join this voice channel.",
             Self::SpeakDenied => "You do not have permission to speak in this voice channel.",
+            Self::DataPublishDenied => {
+                "You do not have permission to share an away note in this voice channel."
+            }
+            Self::InvalidAwayNote => {
+                "Use at most 20 characters and no control characters in an away note."
+            }
+            Self::AwayNotePublish => "Could not share the away note.",
             Self::Authentication(_) => "An active Stoat session is required for voice.",
             Self::Credentials(message) => message,
             Self::Connection => "Could not connect to the voice room.",
             Self::Publish => "Could not publish the microphone.",
             Self::Capture => "Microphone capture failed.",
             Self::Playback => "Voice audio playback failed.",
+            Self::RoomWorkerFailed => "The local voice worker stopped unexpectedly.",
             Self::Disconnected => "The voice room is disconnected.",
             Self::Close => "Could not close the voice room cleanly.",
         })
@@ -145,7 +175,14 @@ enum Control {
     Mute(bool),
     Deafen(bool),
 }
-type Command = (Control, oneshot::Sender<Result<VoiceSnapshot, VoiceError>>);
+enum Operation {
+    Audio(Control),
+    AwayNote(Option<String>),
+}
+type Command = (
+    Operation,
+    oneshot::Sender<Result<VoiceSnapshot, VoiceError>>,
+);
 
 /// Owns one room. Await `leave` before switching channels; dropping the handle
 /// requests cleanup on the Tokio runtime without waiting for it.
@@ -214,6 +251,8 @@ impl VoiceSession {
             error: None,
             remote_participants: Default::default(),
             active_speakers: Default::default(),
+            can_publish_data: false,
+            away_notes: Default::default(),
         });
         let (ready_tx, ready) = oneshot::channel();
         let (presence_tx, presence) = mpsc::channel(16);
@@ -366,10 +405,21 @@ impl VoiceSession {
         self.control(Control::Deafen(deafened)).await
     }
 
+    /// Shares a room-local note, or clears it with `None` or blank input.
+    /// Trims surrounding whitespace and rejects notes over 20 Unicode scalar values.
+    pub async fn set_away_note(&self, note: Option<String>) -> Result<VoiceSnapshot, VoiceError> {
+        self.operation(Operation::AwayNote(away_note::normalize(note)?))
+            .await
+    }
+
     async fn control(&self, control: Control) -> Result<VoiceSnapshot, VoiceError> {
+        self.operation(Operation::Audio(control)).await
+    }
+
+    async fn operation(&self, operation: Operation) -> Result<VoiceSnapshot, VoiceError> {
         let (reply, result) = oneshot::channel();
         self.commands
-            .send((control, reply))
+            .send((operation, reply))
             .await
             .map_err(|_| VoiceError::Disconnected)?;
         result.await.map_err(|_| VoiceError::Disconnected)?
@@ -543,6 +593,8 @@ mod tests {
             error: None,
             remote_participants: ["remote".into()].into(),
             active_speakers: ["me".into(), "remote".into()].into(),
+            can_publish_data: true,
+            away_notes: [("remote".into(), "Lunch".into())].into(),
         };
         assert!(state.is_speaking("me") && state.is_speaking("remote"));
         state.set_phase(VoicePhase::Reconnecting);
@@ -553,6 +605,8 @@ mod tests {
         state.active_speakers.insert("remote".into());
         state.set_phase(VoicePhase::Disconnected);
         assert!(state.remote_participants.is_empty());
+        assert!(state.away_notes.is_empty());
+        assert!(!state.can_publish_data);
         assert!(state.active_speakers.is_empty());
     }
 
@@ -567,9 +621,12 @@ mod tests {
             error: None,
             remote_participants: Default::default(),
             active_speakers: Default::default(),
+            can_publish_data: false,
+            away_notes: Default::default(),
         };
         apply_control(&mut state, Control::Deafen(true)).unwrap();
-        assert!(state.effectively_muted());
+        assert!(state.deafened);
+        assert!(!state.effectively_muted());
         assert!(!state.muted);
         apply_control(&mut state, Control::Deafen(false)).unwrap();
         assert!(!state.effectively_muted());

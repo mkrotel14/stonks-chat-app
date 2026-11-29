@@ -33,6 +33,7 @@ pub struct Participant {
     speaking: bool,
     muted: bool,
     deafened: bool,
+    away_note: Option<String>,
 }
 
 pub fn participants(
@@ -81,6 +82,7 @@ pub fn participants(
         .into_iter()
         .map(|(id, entry)| {
             let speaking = local.is_some_and(|state| state.is_speaking(id));
+            let away_note = local.and_then(|state| state.away_notes.get(id)).cloned();
             let local = if id == me { local } else { None };
             let user = if id == me {
                 Some(&snapshot.current_user)
@@ -112,6 +114,7 @@ pub fn participants(
                 live: entry.is_some_and(|entry| entry.screensharing),
                 camera: entry.is_some_and(|entry| entry.camera),
                 speaking,
+                away_note,
                 muted: local.map_or_else(
                     || entry.is_some_and(|entry| entry.is_publishing == Some(false)),
                     VoiceSnapshot::effectively_muted,
@@ -138,6 +141,7 @@ pub fn render(
     let can_view = voice.read(cx).can_view_video(channel_id);
     let connected = voice.read(cx).roster_state();
     let adjustable = is_connected_roster(connected, channel_id);
+    let can_edit_away_note = voice.read(cx).can_edit_away_note(channel_id);
     div()
         .id(ElementId::Name(format!("voice-roster-{channel_id}").into()))
         .flex()
@@ -249,7 +253,10 @@ pub fn render(
                         .child(entry.name.clone()),
                 )
                 .when(
-                    live || entry.camera || entry.muted || entry.deafened,
+                    live || entry.camera
+                        || entry.muted
+                        || entry.deafened
+                        || entry.away_note.is_some(),
                     |row| {
                         row.child(
                             div()
@@ -320,13 +327,55 @@ pub fn render(
                                         });
                                     }))
                                 })
-                                .when(entry.muted, |badges| {
-                                    badges.child(badge(
-                                        "mute",
-                                        "voice.muted",
-                                        Icon::MicOff,
-                                        theme.text_muted,
-                                    ))
+                                .when(entry.muted || entry.away_note.is_some(), |badges| {
+                                    let editable = entry.is_self && can_edit_away_note;
+                                    let note = entry.away_note.as_deref();
+                                    let label = match (editable, note.is_some()) {
+                                        (true, true) => "voice.editAwayNote",
+                                        (true, false) => "voice.addAwayNote",
+                                        (false, true) => "voice.readAwayNote",
+                                        (false, false) => "voice.muted",
+                                    };
+                                    let preview = if entry.is_self { None } else { note };
+                                    let marker = if entry.muted {
+                                        badge_with_preview(
+                                            "mute",
+                                            label,
+                                            Icon::MicOff,
+                                            theme.text_muted,
+                                            preview,
+                                        )
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .when(
+                                            note.is_some(),
+                                            |marker| {
+                                                marker.child(
+                                                    Icon::MessageCircle.render(theme.text, 14.),
+                                                )
+                                            },
+                                        )
+                                    } else {
+                                        badge_with_preview(
+                                            "note",
+                                            label,
+                                            Icon::MessageCircle,
+                                            theme.text,
+                                            preview,
+                                        )
+                                    };
+                                    badges.child(if editable {
+                                        super::away_note::editor_badge(
+                                            marker, voice, channel_id, &entry.id,
+                                        )
+                                    } else if let Some(note) = note {
+                                        super::away_note::reader_badge(
+                                            marker, voice, channel_id, &entry.id, note, theme, cx,
+                                        )
+                                    } else {
+                                        marker
+                                    })
                                 })
                                 .when(entry.deafened, |badges| {
                                     badges.child(badge(
@@ -623,12 +672,23 @@ fn live_badge(entry: &Participant, can_view: bool, theme: Theme) -> Stateful<Div
 }
 
 fn badge(id: &'static str, label: &str, icon: Icon, color: Rgba) -> Stateful<Div> {
+    badge_with_preview(id, label, icon, color, None)
+}
+
+fn badge_with_preview(
+    id: &'static str,
+    label: &str,
+    icon: Icon,
+    color: Rgba,
+    preview: Option<&str>,
+) -> Stateful<Div> {
     let label = t(label);
+    let tooltip = preview.map_or_else(|| label.clone(), str::to_owned);
     div()
         .id(id)
-        .aria_label(label.clone())
+        .aria_label(label)
         .tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
         })
         .child(icon.render(color, 18.))
 }
@@ -674,14 +734,23 @@ mod tests {
             error: None,
             remote_participants: ["unknown".into(), "remote".into()].into(),
             active_speakers: Default::default(),
+            can_publish_data: false,
+            away_notes: [
+                ("remote".into(), "Back soon".into()),
+                ("me".into(), "My note".into()),
+            ]
+            .into(),
         };
         assert!(is_connected_roster(Some(&state), "room"));
         assert!(!is_connected_roster(Some(&state), "another-room"));
         assert!(!is_connected_roster(None, "room"));
         let joined = participants(&channel, &snapshot, None, Some(&state));
         assert_eq!(joined.len(), 3);
-        assert!(joined[2].muted && joined[2].deafened);
+        assert!(!joined[2].muted && joined[2].deafened);
         assert!(!joined[1].deafened);
+        assert_eq!(joined[1].away_note.as_deref(), Some("Back soon"));
+        assert!(joined[0].away_note.is_none());
+        assert_eq!(joined[2].away_note.as_deref(), Some("My note"));
         assert!(joined.iter().all(|entry| !entry.speaking));
 
         let mut state = VoiceSnapshot {
