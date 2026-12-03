@@ -1,0 +1,149 @@
+name: Publish verified GPUI release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Native CI run ID (dispatch with verify_published_modules enabled)
+        required: true
+        type: string
+      commit_sha:
+        description: Exact 40-character commit SHA to release
+        required: true
+        type: string
+      version:
+        description: App version matching the build (for example 4.2.0)
+        required: true
+        type: string
+      release_notes:
+        description: Release notes in Markdown
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-gpui-production
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'mkrotel14/stonks-chat-app' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: ${{ inputs.build_run }}
+      RELEASE_SHA: ${{ inputs.commit_sha }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_NOTES: ${{ inputs.release_notes }}
+    steps:
+      - name: Validate native CI and promote matching artifacts
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          import time
+          import tomllib
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          run_id = os.environ['BUILD_RUN']
+          sha = os.environ['RELEASE_SHA']
+          version = os.environ['RELEASE_VERSION']
+          tag = f'v{version}'
+          if not (re.fullmatch(r'[0-9]+', run_id) and re.fullmatch(r'[a-f0-9]{40}', sha)
+                  and re.fullmatch(r'\d+\.\d+\.\d+', version)):
+              raise SystemExit('Malformed release inputs')
+
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True)
+
+          def api(endpoint):
+              return json.loads(gh('api', f'repos/{repo}/{endpoint}'))
+
+          for _ in range(132):
+              run = api(f'actions/runs/{run_id}')
+              if (run['path'] != '.github/workflows/gpui.yml' or run['head_branch'] != 'main'
+                      or run['event'] != 'workflow_dispatch' or run['head_sha'] != sha):
+                  raise SystemExit('Build run is not the requested native CI dispatch on main')
+              if run['status'] == 'completed':
+                  break
+              time.sleep(20)
+          else:
+              raise SystemExit('Native CI did not finish in time')
+          if run['conclusion'] != 'success':
+              raise SystemExit(f"Native CI did not pass: {run['conclusion']}")
+          jobs = api(f'actions/runs/{run_id}/attempts/{run["run_attempt"]}/jobs')['jobs']
+          passed = {step['name'] for job in jobs if job['conclusion'] == 'success'
+                    for step in job['steps'] if step['conclusion'] == 'success'}
+          required = {
+              'Verify public modules from a clean Linux data directory',
+              'Verify public modules from a clean Windows data directory',
+              'Build and verify both Arch package identities',
+              'Build and verify the AppImage',
+              'Install and smoke-test in a fresh Fedora container',
+              'Smoke-test the Windows base package without optional media tools',
+          }
+          if not required <= passed:
+              raise SystemExit(f'Required release checks did not pass: {sorted(required - passed)}')
+          manifest = gh('api', '-H', 'Accept: application/vnd.github.raw+json',
+                        f'repos/{repo}/contents/crates/stonks-app/Cargo.toml?ref={sha}')
+          if tomllib.loads(manifest)['package']['version'] != version:
+              raise SystemExit('Version does not match the tested commit')
+
+          expected = {
+              'gpui-arch-x86_64': [f'stonks-{version}-1-x86_64.pkg.tar.zst',
+                                    f'stonks-gpui-{version}-1-x86_64.pkg.tar.zst'],
+              'gpui-appimage-x86_64': [f'Stonks.GPUI_{version}_x86_64.AppImage'],
+              'gpui-fedora-44-x86_64': [f'stonks-gpui-{version}-1.fc44.x86_64.rpm'],
+              'gpui-windows-x86_64': [f'Stonks.GPUI_{version}_x64-setup.exe'],
+          }
+          with tempfile.TemporaryDirectory() as temp:
+              temp = Path(temp)
+              out = temp / 'release'
+              out.mkdir()
+              checksums = {}
+              for artifact, names in expected.items():
+                  path = temp / artifact
+                  gh('run', 'download', run_id, '--repo', repo, '--name', artifact, '--dir', str(path))
+                  for name in names:
+                      matches = list(path.rglob(name))
+                      if len(matches) != 1 or not matches[0].is_file() or matches[0].stat().st_size == 0:
+                          raise SystemExit(f'Missing or ambiguous CI artifact: {name}')
+                      shutil.copyfile(matches[0], out / name)
+                      with (out / name).open('rb') as file:
+                          checksums[name] = hashlib.file_digest(file, 'sha256').hexdigest()
+              (out / 'SHA256SUMS').write_text(''.join(f'{digest}  {name}\n'
+                                                   for name, digest in sorted(checksums.items())))
+              notes = temp / 'release-notes.md'
+              notes.write_text(os.environ['RELEASE_NOTES'] + '\n\n'
+                               f'Built and verified by [native CI](https://github.com/{repo}/actions/runs/{run_id}).\n',
+                               encoding='utf-8')
+              # Creating the ref explicitly fails if the release tag already
+              # exists instead of silently publishing a different commit.
+              gh('api', '--method', 'POST', f'repos/{repo}/git/refs',
+                 '-f', f'ref=refs/tags/{tag}', '-f', f'sha={sha}')
+              print(gh('release', 'create', tag, *map(str, sorted(out.iterdir())), '--repo', repo,
+                       '--verify-tag', '--draft', '--title', f'Stonks Chat {version}',
+                       '--notes-file', str(notes)), flush=True)
+              release = json.loads(gh('release', 'view', tag, '--repo', repo, '--json', 'assets,isDraft'))
+              assets = {asset['name']: asset for asset in release['assets']}
+              if not release['isDraft'] or set(assets) != set(checksums) | {'SHA256SUMS'}:
+                  raise SystemExit('Draft release has unexpected assets')
+              for name, asset in assets.items():
+                  file = out / name
+                  with file.open('rb') as bytes_:
+                      digest = hashlib.file_digest(bytes_, 'sha256').hexdigest()
+                  if asset['size'] != file.stat().st_size or asset.get('digest') != f'sha256:{digest}':
+                      raise SystemExit(f'Uploaded asset did not match: {name}')
+              print(gh('release', 'edit', tag, '--repo', repo, '--draft=false', '--latest'), flush=True)
+          PY
