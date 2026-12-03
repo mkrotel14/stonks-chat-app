@@ -10,9 +10,22 @@ See [GitHub Releases](https://github.com/mkrotel14/stonks-chat-app/releases) for
 
 - Browse servers, DMs, groups, and Saved Notes. Search, sort, or pin conversations and manage friend requests.
 - Read and write messages with replies, reactions, mentions, search, pins, and attachments from the picker, clipboard, or drag and drop.
-- Join voice calls, adjust another participant's microphone volume locally, play soundboard and join clips, and use the shared `@Music` queue.
+- Join voice calls, adjust another participant's microphone volume locally, and play soundboard and join clips. Add the optional Shared Media module to play music or video together.
 - Share a camera or screen and open remote video in a separate resizable viewer. Linux screen capture uses the Wayland portal and PipeWire; available capture and audio options depend on the platform and installed runtime dependencies.
 - Use the wide desktop layout or the compact layout with Messages, Servers, and You tabs. Configure profile, privacy, voice devices, appearance, language, keybindings, and desktop preferences.
+
+## Optional desktop modules
+
+Starting with Stonks Chat 4.2.0, open **Settings → Desktop → Modules** on Linux or Windows (x86-64) to install or remove these modules:
+
+| Module | What it adds |
+| --- | --- |
+| **Shared Media** | Use `@music` and `@video` in voice calls with local files or direct media links, and play media others share. Shared video plays inline and can pop out into a resizable native window. |
+| **YouTube Support** | Use YouTube links with `@music` and `@video`. Requires Shared Media. |
+
+Without Shared Media, the commands are hidden from autocomplete. When someone else shares media, you'll see an **Open Modules** prompt instead of hearing or seeing the stream. Normal voice, cameras, and screen sharing don't require either module.
+
+The base app doesn't bundle the Shared Media helper, FFmpeg, FFprobe, `yt-dlp`, or Deno. Stonks verifies signed module catalogs from [Stonks-Release](https://github.com/mkrotel14/Stonks-Release/releases/tag/shared-media-v1) and downloads third-party tools directly from pinned upstream releases. YouTube Support uses Deno on the device resolving a YouTube link; it isn't used to render the player. See the [module release contract](crates/stonks-core/src/shared_media/README.md) for packaging and source-build configuration.
 
 ## Architecture
 
