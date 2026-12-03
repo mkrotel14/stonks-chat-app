@@ -7,8 +7,9 @@ url='https://github.com/mkrotel14/stonks-chat-app'
 license=('Apache-2.0')
 depends=('glibc' 'gcc-libs' 'glib2' 'dbus' 'libxcb' 'libxkbcommon-x11' 'wayland'
          'fontconfig' 'vulkan-icd-loader' 'vulkan-driver' 'pipewire' 'alsa-lib'
-         'gstreamer>=1.28' 'gst-plugins-base' 'gst-plugins-good' 'gst-plugins-bad' 'gst-libav')
-optdepends=('polkit: in-app Arch updates (also requires a desktop authentication agent)' 'ffmpeg: shared music playback' 'yt-dlp: YouTube music playback' 'deno: YouTube extraction runtime')
+         'gstreamer>=1.28' 'gst-plugins-base' 'gst-plugins-good' 'gst-plugins-bad' 'gst-libav'
+         'tar' 'libarchive')
+optdepends=('polkit: in-app Arch updates (also requires a desktop authentication agent)')
 if [[ $pkgname == stonks ]]; then
   conflicts=('stonks-gpui')
 else

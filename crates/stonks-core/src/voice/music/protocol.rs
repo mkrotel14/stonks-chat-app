@@ -125,9 +125,25 @@ where
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaMode {
+    #[default]
+    Music,
+    Video,
+}
+
+impl MediaMode {
+    fn is_music(&self) -> bool {
+        *self == Self::Music
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MusicSnapshot {
+    #[serde(default, skip_serializing_if = "MediaMode::is_music")]
+    pub mode: MediaMode,
     #[serde(default)]
     pub session_id: String,
     #[serde(default)]
@@ -169,6 +185,8 @@ pub struct MusicSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MusicQueueItem {
+    #[serde(default, skip_serializing_if = "MediaMode::is_music")]
+    pub mode: MediaMode,
     pub id: String,
     pub title: String,
     #[serde(serialize_with = "serialize_source")]
@@ -218,6 +236,8 @@ pub(super) enum MusicPacket {
         session_id: String,
         item_id: String,
         accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflicting_mode: Option<MediaMode>,
     },
     AddBatch {
         session_id: String,
@@ -230,6 +250,8 @@ pub(super) enum MusicPacket {
         request_id: String,
         accepted: bool,
         stale: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflicting_mode: Option<MediaMode>,
     },
     Metadata {
         session_id: String,
@@ -278,8 +300,10 @@ pub(super) fn queue_is_bounded(queue: &[MusicQueueItem], current_item_id: Option
         return false;
     }
     let mut ids = std::collections::HashSet::with_capacity(queue.len());
+    let mode = queue.first().map(|item| item.mode);
     queue.iter().all(|item| {
-        item.is_valid_public()
+        Some(item.mode) == mode
+            && item.is_valid_public()
             && current_item_id != Some(item.id.as_str())
             && ids.insert(item.id.as_str())
     })
@@ -287,7 +311,8 @@ pub(super) fn queue_is_bounded(queue: &[MusicQueueItem], current_item_id: Option
 
 impl MusicSnapshot {
     pub(super) fn has_bounded_queue(&self) -> bool {
-        queue_is_bounded(&self.queue, self.current_item_id.as_deref())
+        self.queue.first().is_none_or(|item| item.mode == self.mode)
+            && queue_is_bounded(&self.queue, self.current_item_id.as_deref())
     }
 
     fn is_valid_public(&self) -> bool {
@@ -350,12 +375,14 @@ impl MusicPacket {
             Self::AddResult {
                 session_id,
                 item_id,
-                ..
+                accepted,
+                conflicting_mode,
             } => {
                 !session_id.is_empty()
                     && bounded(session_id, MAX_SESSION_BYTES)
                     && !item_id.is_empty()
                     && bounded(item_id, MAX_ID_BYTES)
+                    && (!accepted || conflicting_mode.is_none())
             }
             Self::AddBatch {
                 session_id,
@@ -375,12 +402,14 @@ impl MusicPacket {
                 request_id,
                 accepted,
                 stale,
+                conflicting_mode,
             } => {
                 !session_id.is_empty()
                     && bounded(session_id, MAX_SESSION_BYTES)
                     && !request_id.is_empty()
                     && bounded(request_id, MAX_ID_BYTES)
                     && !(*accepted && *stale)
+                    && (!(*accepted || *stale) || conflicting_mode.is_none())
             }
             Self::Metadata {
                 session_id,
@@ -452,6 +481,7 @@ impl MusicPacket {
             Self::Handoff { state, item } => {
                 state.is_valid_public()
                     && item.is_valid_public()
+                    && state.mode == item.mode
                     && state.current_item_id.as_deref() == Some(&item.id)
                     && !state.queue.iter().any(|queued| queued.id == item.id)
             }
@@ -460,7 +490,23 @@ impl MusicPacket {
     }
 }
 
-pub(super) fn session_priority(state: &MusicSnapshot) -> &str {
+pub(super) fn session_order(state: &MusicSnapshot) -> (Option<u128>, &str, &str) {
+    let id = state.session_id.as_str();
+    // Native and Tauri session IDs already carry Unix nanoseconds. The ID stays
+    // fixed across handoffs, unlike the host, revision, and playback position.
+    if let Some((creator, stamp)) = id.rsplit_once(':') {
+        if !creator.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_digit()) {
+            if let Ok(started) = stamp.parse::<u128>() {
+                return (Some(started), creator, id);
+            }
+        }
+    }
+    // Don't assume a timestamped contender is older than an opaque legacy ID.
+    // Keep the legacy ordering among opaque IDs without changing the wire format.
+    (None, session_priority(state), id)
+}
+
+fn session_priority(state: &MusicSnapshot) -> &str {
     state
         .coordinator_id
         .as_deref()

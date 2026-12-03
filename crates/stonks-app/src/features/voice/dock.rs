@@ -1,5 +1,5 @@
 use super::*;
-use crate::shared::images::Images;
+use crate::{features::settings::modules, shared::images::Images};
 use gpui_kit::prelude::FluentBuilder;
 use stonks_core::connection::AppSnapshot;
 use stonks_core::voice::camera::CameraState;
@@ -57,6 +57,7 @@ impl Voice {
         focused: Option<(Option<&AppSnapshot>, Option<&str>, &Entity<Images>)>,
         snapshot: Option<&AppSnapshot>,
         images: &Entity<Images>,
+        open_desktop_modules: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
@@ -410,6 +411,9 @@ impl Voice {
                         .child(name.clone()),
                 )
         };
+        let has_video_preview = music
+            .as_ref()
+            .is_some_and(|card| card.read(cx).has_video_preview());
         let music = music.and_then(|card| {
             let view = card.read(cx);
             view.visible().then(|| {
@@ -429,7 +433,52 @@ impl Voice {
                 view.render_card(&card, layout, music_width, theme, cx)
             })
         });
-        let height = if compact { 164. } else { 124. } + if music.is_some() { 120. } else { 0. };
+        let music = music.or_else(|| {
+            (phase == VoicePhase::Connected
+                && call.music.playback.active
+                && !modules::playback_available(cx))
+            .then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(theme.space1))
+                    .p(px(theme.space2))
+                    .border_1()
+                    .border_color(theme.outline)
+                    .rounded(px(theme.radius_md))
+                    .bg(theme.surface_raised)
+                    .child(
+                        div()
+                            .text_size(px(theme.font_size_sm))
+                            .font_weight(FontWeight::BOLD)
+                            .child(t(match call.music.playback.mode {
+                                stonks_core::voice::MediaMode::Music => {
+                                    "voice.sharedMusicUnavailable"
+                                }
+                                stonks_core::voice::MediaMode::Video => {
+                                    "voice.sharedVideoUnavailable"
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.font_size_xs))
+                            .text_color(theme.text_muted)
+                            .child(t("voice.sharedMediaRequiresModule")),
+                    )
+                    .child(
+                        Button::new("voice-open-desktop-modules", theme)
+                            .variant(ButtonVariant::Secondary)
+                            .label(t("settings.modules.open"))
+                            .on_click(open_desktop_modules),
+                    )
+                    .into_any_element()
+            })
+        });
+        let height = if compact { 164. } else { 124. }
+            + if music.is_some() { 120. } else { 0. }
+            + if has_video_preview { 100. } else { 0. };
         let dock = if floating {
             let origin = position(height);
             dock.absolute()

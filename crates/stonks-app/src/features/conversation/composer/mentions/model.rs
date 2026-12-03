@@ -1,13 +1,22 @@
 use icu_normalizer::ComposingNormalizer;
 use std::{collections::HashMap, ops::Range};
-use stonks_core::connection::{AppSnapshot, ClientChannel, ClientFileReference};
+use stonks_core::{
+    connection::{AppSnapshot, ClientChannel, ClientFileReference},
+    voice::MediaMode,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     User,
     Role,
     Mass,
-    Music,
+    Media(MediaMode),
+}
+
+impl Kind {
+    fn is_media(self) -> bool {
+        matches!(self, Self::Media(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,13 +45,26 @@ impl Candidate {
             colour: None,
         }
     }
-    fn music() -> Self {
-        Self::new(
-            Kind::Music,
-            "@Music",
-            "@Music",
-            Some("Play an audio link or absolute local file path in your voice channel".into()),
-        )
+    fn media(mode: MediaMode) -> Self {
+        let (label, detail) = match mode {
+            MediaMode::Music => (
+                "@Music",
+                "Play an audio link or absolute local file path in your voice channel",
+            ),
+            MediaMode::Video => (
+                "@Video",
+                "Play a video link or absolute local file path in your voice channel",
+            ),
+        };
+        Self::new(Kind::Media(mode), label, label, Some(detail.into()))
+    }
+
+    pub(super) fn into_draft_mention(self, start: usize, label: String) -> Option<DraftMention> {
+        (!self.kind.is_media()).then(|| DraftMention {
+            range: start..start + label.len(),
+            label,
+            token: self.token,
+        })
     }
     pub fn display(&self) -> String {
         if self.kind == Kind::Role {
@@ -59,6 +81,7 @@ pub(super) fn candidates(
     autumn: Option<&str>,
     everyone: bool,
     roles: bool,
+    playback_available: bool,
 ) -> Vec<Candidate> {
     let server = channel
         .server
@@ -95,7 +118,13 @@ pub(super) fn candidates(
     let image = |file: Option<&ClientFileReference>| {
         file.and_then(|file| stonks_core::media::avatar_url(autumn, &file.tag, &file.id))
     };
-    let mut result = vec![Candidate::music()];
+    let mut result = Vec::new();
+    if playback_available {
+        result.extend([
+            Candidate::media(MediaMode::Music),
+            Candidate::media(MediaMode::Video),
+        ]);
+    }
     if server.is_some() && everyone {
         for (label, detail) in [
             ("@everyone", "Notify everyone who can see this channel"),
@@ -190,11 +219,7 @@ pub(super) fn complete<'a>(
             format!("{label} {}", normalize(detail))
                 .contains(&query)
                 .then_some((
-                    (
-                        candidate.kind != Kind::Music,
-                        !name.starts_with(&query),
-                        label,
-                    ),
+                    (!candidate.kind.is_media(), !name.starts_with(&query), label),
                     candidate,
                 ))
         })
@@ -314,29 +339,42 @@ mod tests {
         )
         .unwrap();
         let tokens = |channel: &ClientChannel, everyone, roles| {
-            candidates(channel, &snapshot, None, everyone, roles)
+            candidates(channel, &snapshot, None, everyone, roles, true)
                 .into_iter()
                 .map(|candidate| candidate.token)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             tokens(&channel, false, false),
-            ["<@person>", "<@self>", "@Music"]
+            ["<@person>", "<@self>", "@Music", "@Video"]
         );
         assert_eq!(
             tokens(&channel, true, false),
-            ["<@person>", "<@self>", "@Music", "@everyone", "@online"]
+            [
+                "<@person>",
+                "<@self>",
+                "@Music",
+                "@Video",
+                "@everyone",
+                "@online"
+            ]
         );
         assert_eq!(
             tokens(&channel, false, true),
-            ["<%role>", "<@person>", "<@self>", "@Music"]
+            ["<%role>", "<@person>", "<@self>", "@Music", "@Video"]
         );
         channel.server = None;
         channel.channel_type = "DirectMessage".into();
         channel.recipients = vec!["person".into()];
-        assert_eq!(tokens(&channel, true, true), ["<@person>", "@Music"]);
+        assert_eq!(
+            tokens(&channel, true, true),
+            ["<@person>", "@Music", "@Video"]
+        );
         channel.channel_type = "SavedMessages".into();
-        assert_eq!(tokens(&channel, true, true), ["<@self>", "@Music"]);
+        assert_eq!(
+            tokens(&channel, true, true),
+            ["<@self>", "@Music", "@Video"]
+        );
     }
 
     #[test]
@@ -346,7 +384,7 @@ mod tests {
             json!({"_id": "channel", "channel_type": "TextChannel", "server": "server"}),
         )
         .unwrap();
-        let candidates = candidates(&channel, &snapshot, None, true, true);
+        let candidates = candidates(&channel, &snapshot, None, true, true, true);
         let text = "🦀 @ａｌｉｃｅ suffix";
         let caret = text.find(" suffix").unwrap();
         let (range, matches) = complete(text, caret, &candidates).unwrap();
@@ -362,10 +400,46 @@ mod tests {
             assert_eq!(matches[0].token, "<%role>");
         }
         assert!(complete("%alice", 6, &candidates).is_none());
-        assert_eq!(
-            complete("@", 1, &candidates).unwrap().1[0].display(),
-            "@Music"
-        );
+        let (_, matches) = complete("@", 1, &candidates).unwrap();
+        assert_eq!(matches[0].display(), "@Music");
+        assert_eq!(matches[1].display(), "@Video");
+    }
+
+    #[test]
+    fn missing_playback_only_removes_media_suggestions() {
+        let snapshot = snapshot();
+        let channel = serde_json::from_value(
+            json!({"_id": "channel", "channel_type": "TextChannel", "server": "server"}),
+        )
+        .unwrap();
+        let without_playback = candidates(&channel, &snapshot, None, true, true, false);
+        let mut with_playback = candidates(&channel, &snapshot, None, true, true, true);
+        with_playback.retain(|candidate| !candidate.kind.is_media());
+        assert_eq!(without_playback, with_playback);
+        assert!(complete("@mus", 4, &without_playback).is_none());
+        assert!(complete("@vid", 4, &without_playback).is_none());
+    }
+
+    #[test]
+    fn media_completion_is_case_insensitive_and_inserts_plain_text() {
+        let candidates = [
+            Candidate::media(MediaMode::Music),
+            Candidate::media(MediaMode::Video),
+            Candidate::new(Kind::User, "@Video", "<@person>", None),
+        ];
+        for (query, mode, command) in [
+            ("@mU", MediaMode::Music, "@Music"),
+            ("@vI", MediaMode::Video, "@Video"),
+        ] {
+            let (range, matches) = complete(query, query.len(), &candidates).unwrap();
+            assert_eq!(range, 0..query.len());
+            let candidate = matches[0].clone();
+            assert_eq!(candidate.kind, Kind::Media(mode));
+            let label = candidate.display();
+            assert_eq!(label, command);
+            assert!(candidate.into_draft_mention(range.start, label).is_none());
+        }
+        assert!(complete("%vid", 4, &candidates).is_none());
     }
 
     #[test]

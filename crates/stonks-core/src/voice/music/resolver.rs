@@ -1,42 +1,27 @@
-//! Local-file, direct-URL and bundled-tool media resolution.
-use super::protocol::{public_source_url, safe_artwork_url, transferable_url, MAX_QUEUE_ITEMS};
+//! Local-file and direct-URL metadata, plus the installed extractor's lifecycle.
+#[path = "media_helper.rs"]
+pub(super) mod media_helper;
+
+use self::media_helper::{
+    capture, executable, process, Helper, MAX_EXTRACTOR_BYTES, YOUTUBE_UNAVAILABLE,
+};
+use super::protocol::{public_source_url, MediaMode, MAX_QUEUE_ITEMS};
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
-use tokio::process::Command;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Deserialize)]
 pub(super) struct ResolvedMedia {
     pub(super) title: String,
     pub(super) artist: Option<String>,
     pub(super) stream_url: String,
+    pub(super) separate_audio_url: Option<String>,
     pub(super) transfer_url: Option<String>,
     pub(super) source_url: String,
     pub(super) artwork_url: Option<String>,
     pub(super) duration_seconds: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-struct YtDlpInfo {
-    title: Option<String>,
-    id: Option<String>,
-    artist: Option<String>,
-    uploader: Option<String>,
-    url: Option<String>,
-    webpage_url: Option<String>,
-    availability: Option<String>,
-    thumbnail: Option<String>,
-    duration: Option<f64>,
-    requested_formats: Option<Vec<YtDlpFormat>>,
-    entries: Option<Vec<Option<YtDlpInfo>>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct YtDlpFormat {
-    url: Option<String>,
-    acodec: Option<String>,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Deserialize)]
 pub(super) struct ResolvedCollectionEntry {
     pub(super) title: String,
     pub(super) playback_source: String,
@@ -76,7 +61,7 @@ pub(super) fn is_collection_url(value: &str) -> bool {
     })
 }
 
-fn is_youtube_url(value: &str) -> bool {
+pub(super) fn is_youtube_url(value: &str) -> bool {
     let Ok(url) = url::Url::parse(value) else {
         return false;
     };
@@ -89,70 +74,38 @@ fn is_youtube_url(value: &str) -> bool {
     )
 }
 
-fn tool_directories(executable_directory: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut directories = Vec::new();
-    if let Some(directory) = executable_directory {
-        // The Windows installer places media tools beside the app under resources/media.
-        directories.push(directory.join("resources").join("media"));
-        directories.push(directory.join("media"));
-        directories.push(directory);
-    }
-    #[cfg(target_os = "linux")]
-    directories.push(PathBuf::from("/usr/lib/stonks/media"));
-    directories
-}
-
-pub(super) fn tool_path(name: &str) -> PathBuf {
-    let env_name = format!(
-        "STONKS_{}_PATH",
-        name.replace('-', "_").to_ascii_uppercase()
-    );
-    if let Some(path) = std::env::var_os(env_name) {
-        return PathBuf::from(path);
-    }
-    let executable = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_owned()
-    };
-    let directories = tool_directories(
-        std::env::current_exe()
-            .ok()
-            .and_then(|current| current.parent().map(PathBuf::from)),
-    );
-    find_tool(&executable, directories)
-}
-
-fn find_tool(executable: &str, directories: Vec<PathBuf>) -> PathBuf {
-    // The packages ship canonical names; use the override for custom filenames.
-    // Prefix matches can select directories, notices, or unrelated binaries.
-    directories
-        .into_iter()
-        .map(|directory| directory.join(executable))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(executable))
-}
-
 pub(super) async fn resolve_media(
     requested: &str,
     local_file: bool,
 ) -> Result<ResolvedMedia, String> {
+    resolve_for_mode(requested, local_file, MediaMode::Music).await
+}
+
+pub(super) async fn resolve_for_mode(
+    requested: &str,
+    local_file: bool,
+    mode: MediaMode,
+) -> Result<ResolvedMedia, String> {
     if local_file {
         let path = PathBuf::from(requested);
         if !path.is_file() {
-            return Err("The selected audio file is no longer available.".into());
+            return Err("The selected media file is no longer available.".into());
         }
         let title = path
             .file_stem()
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
-            .unwrap_or("Local audio")
+            .unwrap_or(match mode {
+                MediaMode::Music => "Local audio",
+                MediaMode::Video => "Local video",
+            })
             .to_owned();
         return Ok(ResolvedMedia {
             title,
             artist: None,
             transfer_url: None,
             stream_url: path.to_string_lossy().into_owned(),
+            separate_audio_url: None,
             source_url: "Local file".into(),
             artwork_url: None,
             duration_seconds: None,
@@ -163,51 +116,50 @@ pub(super) async fn resolve_media(
         return Err("The media URL is invalid.".into());
     }
     if !is_youtube_url(requested) {
-        let title = parsed.host_str().unwrap_or("Audio stream").to_owned();
+        let title = parsed.host_str().unwrap_or("Media stream").to_owned();
         return Ok(ResolvedMedia {
             title,
             artist: None,
             transfer_url: None,
             stream_url: requested.into(),
+            separate_audio_url: None,
             source_url: public_source_url(requested),
             artwork_url: None,
             duration_seconds: None,
         });
     }
 
-    let js_runtime = format!("deno:{}", tool_path("deno").to_string_lossy());
-    let output = tokio::time::timeout(
-        Duration::from_secs(45),
-        yt_dlp_command()
-            .args([
-                "--no-config",
-                "--no-playlist",
-                "--no-warnings",
-                "--dump-single-json",
-                "--js-runtimes",
-                &js_runtime,
-                "-f",
-                "bestaudio/best",
-                requested,
-            ])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| "The media resolver timed out.".to_string())?
-    .map_err(|_| "The media resolver is unavailable.".to_string())?;
-    if !output.status.success() {
-        return Err("The media resolver could not load this track.".into());
-    }
-    parse_youtube_metadata(requested, &output.stdout)
-}
-
-fn yt_dlp_command() -> Command {
-    #[allow(unused_mut)]
-    let mut command = Command::new(tool_path("yt-dlp"));
-    #[cfg(target_os = "windows")]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    command
+    let helper = Helper::connect().await.map_err(|_| YOUTUBE_UNAVAILABLE)?;
+    let deno = executable("deno").map_err(|_| YOUTUBE_UNAVAILABLE)?;
+    let deno = deno.to_str().ok_or(YOUTUBE_UNAVAILABLE)?;
+    let mode_arg = match mode {
+        MediaMode::Music => "music",
+        MediaMode::Video => "video",
+    };
+    let args = helper
+        .plan(&["plan-youtube", mode_arg, deno, requested])
+        .await
+        .map_err(|_| "The media resolver is unavailable.")?;
+    let raw = extract_metadata(args, Duration::from_secs(45))
+        .await
+        .map_err(|error| match error {
+            ExtractError::Timeout => "The media resolver timed out.",
+            ExtractError::Unavailable => "The media resolver is unavailable.",
+            ExtractError::Failed if mode == MediaMode::Video => "Could not find a playable YouTube video stream. The source may be unavailable or restricted.",
+            ExtractError::Failed => "The media resolver could not load this track.",
+        })?;
+    helper
+        .parse(
+            &["parse-youtube", mode_arg, requested],
+            &raw,
+            "The media resolver returned invalid metadata.",
+            &[
+                "The media resolver did not return an audio stream.",
+                "The media resolver did not return a video stream.",
+            ],
+        )
+        .await
+        .map_err(str::to_owned)
 }
 
 pub(super) async fn resolve_collection(
@@ -216,235 +168,139 @@ pub(super) async fn resolve_collection(
     if !is_collection_url(requested) {
         return Err("The playlist or album URL is invalid.".into());
     }
-    let js_runtime = format!("deno:{}", tool_path("deno").to_string_lossy());
+    let helper = Helper::connect().await.map_err(|_| YOUTUBE_UNAVAILABLE)?;
+    let deno = executable("deno").map_err(|_| YOUTUBE_UNAVAILABLE)?;
+    let deno = deno.to_str().ok_or(YOUTUBE_UNAVAILABLE)?;
     let playlist_end = (MAX_QUEUE_ITEMS + 1).to_string();
-    let output = tokio::time::timeout(
-        Duration::from_secs(90),
-        yt_dlp_command()
-            .args([
-                "--no-config",
-                "--flat-playlist",
-                "--no-warnings",
-                "--dump-single-json",
-                "--playlist-end",
-                &playlist_end,
-                "--js-runtimes",
-                &js_runtime,
-                requested,
-            ])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| "The playlist resolver timed out.".to_string())?
-    .map_err(|_| "The playlist resolver is unavailable.".to_string())?;
-    if !output.status.success() {
-        return Err("The playlist or album could not be loaded.".into());
-    }
-    parse_collection_metadata(requested, &output.stdout)
-}
-
-fn parse_collection_metadata(
-    requested: &str,
-    bytes: &[u8],
-) -> Result<Vec<ResolvedCollectionEntry>, String> {
-    let info: YtDlpInfo = serde_json::from_slice(bytes)
-        .map_err(|_| "The playlist resolver returned invalid metadata.".to_string())?;
-    let entries = info
-        .entries
-        .ok_or_else(|| "The URL does not contain a playlist or album.".to_string())?;
+    let args = helper
+        .plan(&["plan-collection", &playlist_end, deno, requested])
+        .await
+        .map_err(|_| "The playlist resolver is unavailable.")?;
+    let raw = extract_metadata(args, Duration::from_secs(90))
+        .await
+        .map_err(|error| match error {
+            ExtractError::Timeout => "The playlist resolver timed out.",
+            ExtractError::Unavailable => "The playlist resolver is unavailable.",
+            ExtractError::Failed => "The playlist or album could not be loaded.",
+        })?;
+    let entries: Vec<ResolvedCollectionEntry> = helper
+        .parse(
+            &["parse-collection"],
+            &raw,
+            "The playlist resolver returned invalid metadata.",
+            &[
+                "The URL does not contain a playlist or album.",
+                "The playlist or album is empty.",
+                super::commands::QUEUE_FULL_ERROR,
+                "The playlist contains an unavailable track.",
+                "The playlist contains an invalid track.",
+            ],
+        )
+        .await?;
     if entries.is_empty() {
         return Err("The playlist or album is empty.".into());
     }
     if entries.len() > MAX_QUEUE_ITEMS {
-        return Err("The shared music queue is full (100 tracks).".into());
+        return Err(super::commands::QUEUE_FULL_ERROR.into());
     }
-    entries
-        .into_iter()
-        .map(|entry| {
-            let entry =
-                entry.ok_or_else(|| "The playlist contains an unavailable track.".to_string())?;
-            let playback_source = entry
-                .webpage_url
-                .or_else(|| entry.url.filter(|value| url::Url::parse(value).is_ok()))
-                .or_else(|| {
-                    (is_youtube_url(requested))
-                        .then(|| {
-                            entry
-                                .id
-                                .map(|id| format!("https://www.youtube.com/watch?v={id}"))
-                        })
-                        .flatten()
-                })
-                .ok_or_else(|| "The playlist contains an invalid track.".to_string())?;
-            let source_url = public_source_url(&playback_source);
-            if source_url.is_empty() {
-                return Err("The playlist contains an invalid track.".to_string());
-            }
-            Ok(ResolvedCollectionEntry {
-                title: entry.title.unwrap_or_else(|| "Queued track".into()),
-                playback_source,
-                source_url,
-                artwork_url: entry.thumbnail.as_deref().and_then(safe_artwork_url),
-            })
-        })
-        .collect()
+    Ok(entries)
 }
 
-fn parse_youtube_metadata(requested: &str, bytes: &[u8]) -> Result<ResolvedMedia, String> {
-    let info: YtDlpInfo = serde_json::from_slice(bytes)
-        .map_err(|_| "The media resolver returned invalid metadata.".to_string())?;
-    let stream_url = info
-        .url
-        .or_else(|| {
-            info.requested_formats.and_then(|formats| {
-                formats
-                    .into_iter()
-                    .find(|format| {
-                        format
-                            .acodec
-                            .as_deref()
-                            .is_some_and(|codec| codec != "none")
-                    })
-                    .and_then(|format| format.url)
-            })
-        })
-        .ok_or("The media resolver did not return an audio stream.")?;
-    Ok(ResolvedMedia {
-        title: info.title.unwrap_or_else(|| "YouTube audio".into()),
-        artist: info.artist.or(info.uploader),
-        stream_url,
-        transfer_url: (info.availability.as_deref() == Some("public"))
-            .then(|| info.webpage_url.as_deref().and_then(transferable_url))
-            .flatten(),
-        source_url: public_source_url(info.webpage_url.as_deref().unwrap_or(requested)),
-        artwork_url: info.thumbnail.as_deref().and_then(safe_artwork_url),
-        duration_seconds: info
-            .duration
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|value| value.round() as u64),
-    })
+enum ExtractError {
+    Timeout,
+    Unavailable,
+    Failed,
+}
+
+async fn extract_metadata(args: Vec<String>, deadline: Duration) -> Result<Vec<u8>, ExtractError> {
+    let path = executable("yt-dlp").map_err(|_| ExtractError::Unavailable)?;
+    let mut command = process(&path);
+    command.args(args);
+    let output = tokio::time::timeout(deadline, capture(command, None, MAX_EXTRACTOR_BYTES))
+        .await
+        .map_err(|_| ExtractError::Timeout)?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidData => ExtractError::Failed,
+            _ => ExtractError::Unavailable,
+        })?;
+    if !output.status.success() {
+        return Err(ExtractError::Failed);
+    }
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_confirmed_public_canonical_video_pages_are_transferable() {
-        let page = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
-        for (availability, webpage, expected) in [
-            ("public", page, Some(page)),
-            ("unlisted", page, None),
-            ("private", page, None),
-            (
-                "public",
-                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&token=secret",
-                None,
-            ),
-        ] {
-            let metadata = serde_json::json!({
-                "availability": availability,
-                "webpage_url": webpage,
-                "url": "https://example.com/stream?signature=private"
-            });
-            let media =
-                parse_youtube_metadata(page, &serde_json::to_vec(&metadata).unwrap()).unwrap();
-            assert_eq!(media.transfer_url.as_deref(), expected);
-        }
-    }
-
-    #[test]
-    fn metadata_selects_audio_and_preserves_public_source() {
-        let media = parse_youtube_metadata(
-            "https://youtu.be/test",
-            br#"{
-            "title":"Track", "uploader":"Creator", "duration":12.6,
-            "requested_formats":[
-                {"url":"https://cdn.test/video", "acodec":"none"},
-                {"url":"https://cdn.test/audio", "acodec":"opus"}
-            ]
-        }"#,
-        )
-        .unwrap();
-        assert_eq!(media.stream_url, "https://cdn.test/audio");
-        assert_eq!(media.source_url, "https://youtu.be/");
-        assert_eq!(media.title, "Track");
-        assert_eq!(media.artist.as_deref(), Some("Creator"));
-        assert_eq!(media.duration_seconds, Some(13));
-    }
-
-    #[test]
-    fn metadata_prefers_direct_stream_and_rejects_negative_duration() {
-        let media = parse_youtube_metadata(
-            "https://youtu.be/test",
-            br#"{
-            "url":"https://cdn.test/direct", "artist":"Artist", "uploader":"Uploader",
-            "webpage_url":"https://www.youtube.com/watch?v=test", "duration":-1,
-            "requested_formats":[{"url":"https://cdn.test/fallback", "acodec":"opus"}]
-        }"#,
-        )
-        .unwrap();
-        assert_eq!(media.stream_url, "https://cdn.test/direct");
-        assert_eq!(media.artist.as_deref(), Some("Artist"));
-        assert_eq!(media.source_url, "https://www.youtube.com/");
-        assert_eq!(media.duration_seconds, None);
-    }
-
-    #[test]
-    fn malformed_metadata_and_missing_audio_fail() {
-        assert!(parse_youtube_metadata("https://youtu.be/test", b"not json").is_err());
-        assert!(parse_youtube_metadata(
-            "https://youtu.be/test",
-            br#"{
-            "requested_formats":[{"url":"https://cdn.test/video", "acodec":"none"}]
-        }"#
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn collection_metadata_preserves_order_and_keeps_locators_private() {
-        let entries = parse_collection_metadata(
-            "https://www.youtube.com/playlist?list=ordered",
-            br#"{
-                "entries": [
-                    {"id":"first", "title":"First", "url":"first"},
-                    {"id":"second", "title":"Second", "webpage_url":"https://www.youtube.com/watch?v=second&token=private"}
-                ]
-            }"#,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn local_and_direct_metadata_do_not_require_media_tools() {
+        let local = tempfile::Builder::new()
+            .prefix("track")
+            .suffix(".wav")
+            .tempfile()
+            .unwrap();
+        let path = local.path().to_str().unwrap();
+        let media = resolve_media(path, true).await.unwrap();
+        assert_eq!(media.stream_url, path);
+        assert_eq!(media.source_url, "Local file");
         assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.title.as_str())
-                .collect::<Vec<_>>(),
-            vec!["First", "Second"]
+            media.title,
+            local.path().file_stem().unwrap().to_str().unwrap()
         );
+        let url = "https://example.com/path/stream?signature=private";
+        let media = resolve_for_mode(url, false, MediaMode::Video)
+            .await
+            .unwrap();
+        assert_eq!(media.stream_url, url);
+        assert_eq!(media.source_url, "https://example.com/");
+        assert_eq!(media.title, "example.com");
+        assert_eq!(media.transfer_url, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the installed media helper; parses offline fixtures only"]
+    async fn helper_metadata_matches_app_types_and_keeps_locators_private() {
+        let helper = Helper::connect().await.unwrap();
+        let page = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let video = "https://example.com/video?signature=private";
+        let audio = "https://example.com/audio?signature=private";
+        let raw = serde_json::json!({
+            "webpage_url": page, "availability": "public", "duration": 12.6,
+            "requested_formats": [
+                { "url": audio, "vcodec": "none", "acodec": "opus" },
+                { "url": video, "vcodec": "vp9", "acodec": "none" }
+            ]
+        })
+        .to_string();
+        let media: ResolvedMedia = helper
+            .parse(
+                &["parse-youtube", "video", page],
+                raw.as_bytes(),
+                "invalid fixture",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(media.stream_url, video);
+        assert_eq!(media.separate_audio_url.as_deref(), Some(audio));
+        assert_eq!(media.source_url, "https://www.youtube.com/");
+        assert_eq!(media.transfer_url.as_deref(), Some(page));
+        assert_eq!(media.duration_seconds, Some(13));
+
+        let entries: Vec<ResolvedCollectionEntry> = helper.parse(
+            &["parse-collection"],
+            br#"{"original_url":"https://www.youtube.com/playlist?list=ordered","entries":[{"id":"first","title":"First"},{"webpage_url":"https://www.youtube.com/watch?v=second&token=private","title":"Second"}]}"#,
+            "invalid fixture",
+            &[],
+        ).await.unwrap();
         assert_eq!(
             entries[0].playback_source,
             "https://www.youtube.com/watch?v=first"
         );
+        assert_eq!(entries[1].title, "Second");
         assert!(entries[1].playback_source.contains("token=private"));
         assert_eq!(entries[1].source_url, "https://www.youtube.com/");
-        assert!(!serde_json::to_string(&entries[1].source_url)
-            .unwrap()
-            .contains("private"));
-    }
-
-    #[test]
-    fn malformed_and_empty_collections_fail() {
-        assert!(parse_collection_metadata("https://example.com/playlist/1", b"not json").is_err());
-        assert!(
-            parse_collection_metadata("https://example.com/playlist/1", br#"{"entries":[]}"#,)
-                .is_err()
-        );
-        assert!(parse_collection_metadata(
-            "https://example.com/playlist/1",
-            br#"{"entries":[null]}"#,
-        )
-        .is_err());
     }
 
     #[test]
@@ -453,40 +309,6 @@ mod tests {
         assert!(is_collection_url("https://example.com/albums/example"));
         assert!(!is_collection_url("https://youtu.be/abc"));
         assert!(!is_collection_url("not a url"));
-    }
-
-    #[test]
-    fn finds_canonical_windows_tools_in_the_installed_layout() {
-        let root = tempfile::tempdir().unwrap();
-        let app = root.path().join("Stonks GPUI");
-        let media = app.join("resources").join("media");
-        std::fs::create_dir_all(&media).unwrap();
-        for tool in ["ffmpeg.exe", "yt-dlp.exe", "deno.exe"] {
-            let bundled = media.join(tool);
-            std::fs::write(&bundled, []).unwrap();
-            std::fs::write(app.join(tool), []).unwrap();
-            assert_eq!(
-                find_tool(tool, tool_directories(Some(app.clone()))),
-                bundled
-            );
-        }
-    }
-
-    #[test]
-    fn skips_non_tools_and_falls_back_to_the_path_name() {
-        let root = tempfile::tempdir().unwrap();
-        let media = root.path().join("resources").join("media");
-        std::fs::create_dir_all(media.join("ffmpeg.exe")).unwrap();
-        std::fs::write(media.join("ffmpeg-license.txt"), []).unwrap();
-        let directories = vec![media, root.path().to_owned()];
-        let alternate = root.path().join("ffmpeg.exe");
-        std::fs::write(&alternate, []).unwrap();
-        assert_eq!(find_tool("ffmpeg.exe", directories.clone()), alternate);
-        std::fs::remove_file(alternate).unwrap();
-        assert_eq!(
-            find_tool("ffmpeg.exe", directories),
-            PathBuf::from("ffmpeg.exe")
-        );
     }
 
     #[test]

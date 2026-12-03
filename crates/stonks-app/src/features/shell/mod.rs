@@ -72,6 +72,7 @@ pub struct ShellView {
     shell_error: Option<String>,
     voice: Entity<super::voice::Voice>,
     _voice_observe: Subscription,
+    _modules_observe: Subscription,
     policy: Arc<HttpPolicy>,
     message_panel: Entity<MessagePanel>,
     _panel_sub: Subscription,

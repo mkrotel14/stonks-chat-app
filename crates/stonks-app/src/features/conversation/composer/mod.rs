@@ -3,7 +3,7 @@ use futures_util::future::AbortHandle;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Subscription, Task, Window};
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Instant};
-use stonks_core::{http::HttpPolicy, messages::models::TimelineMessage};
+use stonks_core::{http::HttpPolicy, messages::models::TimelineMessage, voice::MediaMode};
 
 mod attachments;
 mod editor;
@@ -31,12 +31,19 @@ impl Drop for Request {
     }
 }
 
-pub(crate) struct MusicSubmission {
+pub(crate) struct MediaSubmission {
     pub result: tokio::sync::oneshot::Receiver<Result<(), String>>,
     pub is_current: Box<dyn Fn(&App) -> bool>,
 }
 
-type MusicRoute = Rc<dyn Fn(String, &mut App) -> Result<MusicSubmission, String>>;
+type MediaRoute = Rc<dyn Fn(MediaMode, String, &mut App) -> Result<MediaSubmission, String>>;
+
+pub(crate) fn media_queue_unavailable(mode: MediaMode) -> String {
+    match mode {
+        MediaMode::Music => stonks_ui::i18n::t("messages.musicQueueUnavailable"),
+        MediaMode::Video => "Connect to voice to use the video queue.".into(),
+    }
+}
 
 pub struct Sent(pub TimelineMessage);
 
@@ -45,7 +52,7 @@ pub struct Composer {
     state: ComposerState,
     policy: Arc<HttpPolicy>,
     requests: HashMap<u64, Request>,
-    pub(crate) music_route: Option<MusicRoute>,
+    pub(crate) media_route: Option<MediaRoute>,
     attachment_route: Option<AttachmentRoute>,
     attachment_access: Option<AttachmentAccess>,
     picker: Option<Task<()>>,
@@ -108,7 +115,7 @@ impl Composer {
             state: ComposerState::default(),
             policy,
             requests: HashMap::new(),
-            music_route: None,
+            media_route: None,
             attachment_route: None,
             attachment_access: None,
             picker: None,

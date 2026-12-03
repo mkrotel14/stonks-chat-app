@@ -28,7 +28,8 @@ pub(crate) enum FeedError {
 }
 
 impl FrameFeed {
-    pub(super) fn channel() -> (Self, watch::Receiver<Option<Arc<RenderImage>>>) {
+    pub(in crate::features::voice) fn channel() -> (Self, watch::Receiver<Option<Arc<RenderImage>>>)
+    {
         let (tx, rx) = watch::channel(None);
         (Self(tx), rx)
     }
@@ -61,7 +62,7 @@ impl FrameFeed {
             .map_err(|_| FeedError::ViewerClosed)
     }
 
-    pub(super) fn clear(&self) {
+    pub(in crate::features::voice) fn clear(&self) {
         let _ = self.0.send(None);
     }
 
@@ -166,7 +167,7 @@ impl AudioRail {
 /// display to center it there; subsequent placement is compositor-managed.
 /// Keep the handle for explicit close/activation. `on_close` runs once on
 /// GPUI after the view is released (not if window creation fails).
-pub(crate) fn open(
+pub(super) fn open(
     title: SharedString,
     display_id: Option<DisplayId>,
     audio: Option<AudioControls>,

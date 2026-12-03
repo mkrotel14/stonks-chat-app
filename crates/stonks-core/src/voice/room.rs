@@ -26,8 +26,8 @@ use super::{
     listening::RemoteGain,
     music,
     presence::Presence,
-    screen, soundboard, Command, Operation, VoiceError, VoiceJoinRequest, VoiceListeningGains,
-    VoicePhase, VoicePresence, VoiceSnapshot,
+    screen, soundboard, video_view, Command, Operation, VoiceError, VoiceJoinRequest,
+    VoiceListeningGains, VoicePhase, VoicePresence, VoiceSnapshot,
 };
 
 pub(super) struct SoundboardStartup {
@@ -75,6 +75,7 @@ pub(super) async fn run(
     listening_gains: VoiceListeningGains,
     music_inbox: mpsc::Receiver<music::Command>,
     music_updates: watch::Sender<music::MusicSnapshot>,
+    playback_frames: video_view::FrameSender,
 ) -> Result<(), VoiceError> {
     let scope_end = policy.authenticated_scope_ended(&context);
     tokio::pin!(scope_end);
@@ -128,7 +129,10 @@ pub(super) async fn run(
     let local_id = room.local_participant().identity().to_string();
     state.remote_participants = remote_participant_ids(&room);
     let mut presence = Presence::default();
+    let mut module_changes = crate::shared_media::changed();
+    let media_installed = crate::shared_media::status().playback;
     let mut playback = Playback {
+        media_installed,
         gains: listening_gains.clone(),
         viewed_audio: Some(screen.viewed_audio.clone()),
         ..Playback::default()
@@ -136,6 +140,9 @@ pub(super) async fn run(
     playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
     state_tx.send_replace(state.clone());
 
+    let mut music_state = music_updates.subscribe();
+    let mut media_view = video_view::Viewing::playback(playback_frames);
+    media_view.module_installed = media_installed;
     let music_cancel = tokio_util::sync::CancellationToken::new();
     let mut music_job = JoinSet::new();
     music_job.spawn(music::run(
@@ -249,6 +256,19 @@ pub(super) async fn run(
                         screen.sharing.finished(result.unwrap_or(Err(screen::ScreenShareError::Capture)));
                     }
                 }
+                Ok(()) = module_changes.changed() => {
+                    let installed = crate::shared_media::status().playback;
+                    if playback.media_installed != installed {
+                        playback.media_installed = installed;
+                        media_view.module_installed = installed;
+                        playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
+                        media_view.reconcile(&room, state.phase == VoicePhase::Connected).await;
+                    }
+                }
+                Ok(()) = music_state.changed() => {
+                    let snapshot = music_state.borrow_and_update().clone();
+                    media_view.reconcile_playback(&room, state.phase == VoicePhase::Connected, &snapshot).await;
+                }
                 event = events.recv() => {
                     match event {
                         None => {
@@ -275,6 +295,7 @@ pub(super) async fn run(
                             camera.stop(None);
                             screen.viewing.reconcile(&room, false).await;
                             camera.viewing.reconcile(&room, false).await;
+                            media_view.reconcile(&room, false).await;
                             update_microphone(&state, microphone.as_ref(), capture.as_ref());
                             state_tx.send_replace(state.clone());
                             playback.stop().await;
@@ -289,6 +310,7 @@ pub(super) async fn run(
                             state.can_publish_data = away_note::can_publish(&room);
                             screen.viewing.reconcile(&room, true).await;
                             camera.viewing.reconcile(&room, true).await;
+                            media_view.reconcile(&room, true).await;
                             if !grant_allows_microphone(room.local_participant().permission().as_ref()) {
                                 revoke(&mut state, &mut microphone, &mut capture);
                             }
@@ -347,6 +369,7 @@ pub(super) async fn run(
                             }
                             screen.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
                             camera.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
+                            media_view.reconcile(&room, state.phase == VoicePhase::Connected).await;
                             let membership_changed = refresh_remote_participants(&room, &mut state);
                             let id = participant.identity().to_string();
                             let note_removed = away_note::update(&mut state, &id, None);
@@ -365,6 +388,7 @@ pub(super) async fn run(
                                     away_note::resync(&room, &state, &local_id).await;
                                 }
                             }
+                            media_view.reconcile(&room, state.phase == VoicePhase::Connected).await;
                             screen.sharing.check_grant(permission.as_ref());
                             if !camera::allows_camera(permission.as_ref()) { camera.stop(None); }
                             if !grant_allows_microphone(permission.as_ref()) {
@@ -385,7 +409,7 @@ pub(super) async fn run(
                                 // wiring its signaling callback. An earlier scan may have set
                                 // is_desired without actually sending the subscription request.
                                 publication.set_subscribed(wants_remote_audio(
-                                    publication.source(), enabled, selected,
+                                    &publication.name(), publication.source(), enabled, selected, playback.media_installed,
                                 ));
                             }
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
@@ -393,6 +417,7 @@ pub(super) async fn run(
                             let sid = publication.sid();
                             screen.viewing.reconcile_published(&room, connected, Some(&sid)).await;
                             camera.viewing.reconcile_published(&room, connected, Some(&sid)).await;
+                            media_view.reconcile_published(&room, connected, Some(&sid)).await;
                         }
                         Some(RoomEvent::TrackSubscribed { publication, .. }
                             | RoomEvent::TrackUnsubscribed { publication, .. }
@@ -403,11 +428,18 @@ pub(super) async fn run(
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
                             screen.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
                             camera.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
+                            media_view.reconcile(&room, state.phase == VoicePhase::Connected).await;
+                        }
+                        Some(RoomEvent::LocalTrackPublished { publication, .. }
+                            | RoomEvent::LocalTrackUnpublished { publication, .. }
+                            | RoomEvent::LocalTrackRepublished { publication, .. }) if publication.kind() == TrackKind::Video => {
+                            media_view.reconcile(&room, state.phase == VoicePhase::Connected).await;
                         }
                         Some(RoomEvent::TrackMuted { .. } | RoomEvent::TrackUnmuted { .. }) => {
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
                             screen.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
                             camera.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
+                            media_view.reconcile(&room, state.phase == VoicePhase::Connected).await;
                         }
                         _ => {}
                     }
@@ -458,6 +490,7 @@ pub(super) async fn run(
     screen.inbox.close();
     screen.sharing.stop(None);
     screen.viewing.stop().await;
+    media_view.stop().await;
     music_cancel.cancel();
     sound_jobs.shutdown().await;
     playback.stop().await;
@@ -579,14 +612,25 @@ async fn read_capture(capture: &mut Option<Capture>) -> Result<(), VoiceError> {
 
 #[derive(Default)]
 struct Playback {
+    media_installed: bool,
     gains: VoiceListeningGains,
     viewed_audio: Option<watch::Sender<Option<String>>>,
     jobs: JoinSet<Result<(), VoiceError>>,
     tracks: HashMap<TrackSid, AbortHandle>,
 }
 
-fn wants_remote_audio(source: TrackSource, enabled: bool, selected: bool) -> bool {
-    source != TrackSource::ScreenshareAudio || (enabled && selected)
+fn wants_remote_audio(
+    name: &str,
+    source: TrackSource,
+    enabled: bool,
+    selected: bool,
+    media_installed: bool,
+) -> bool {
+    if source == TrackSource::ScreenshareAudio {
+        enabled && selected
+    } else {
+        name != "music" || media_installed
+    }
 }
 
 impl Playback {
@@ -629,7 +673,13 @@ impl Playback {
                 if stereo && selected && state.phase == VoicePhase::Connected {
                     viewed_audio = Some(identity.clone());
                 }
-                let wanted = wants_remote_audio(publication.source(), enabled, selected);
+                let wanted = wants_remote_audio(
+                    &publication.name(),
+                    publication.source(),
+                    enabled,
+                    selected,
+                    self.media_installed,
+                );
                 if publication.is_desired() != wanted {
                     publication.set_subscribed(wanted);
                 }
@@ -682,16 +732,38 @@ mod tests {
     fn room_audio_stays_subscribed_while_deafened_but_screen_audio_requires_a_view() {
         for enabled in [false, true] {
             for selected in [false, true] {
-                // Soundboard, music, and voice publish with the microphone source.
-                assert!(wants_remote_audio(
-                    TrackSource::Microphone,
-                    enabled,
-                    selected
-                ));
-                assert_eq!(
-                    wants_remote_audio(TrackSource::ScreenshareAudio, enabled, selected),
-                    enabled && selected,
-                );
+                for installed in [false, true] {
+                    // Soundboard, music, and voice publish with the microphone source.
+                    for name in ["microphone", "soundboard"] {
+                        assert!(wants_remote_audio(
+                            name,
+                            TrackSource::Microphone,
+                            enabled,
+                            selected,
+                            installed,
+                        ));
+                    }
+                    assert_eq!(
+                        wants_remote_audio(
+                            "music",
+                            TrackSource::Microphone,
+                            enabled,
+                            selected,
+                            installed
+                        ),
+                        installed,
+                    );
+                    assert_eq!(
+                        wants_remote_audio(
+                            "music",
+                            TrackSource::ScreenshareAudio,
+                            enabled,
+                            selected,
+                            installed
+                        ),
+                        enabled && selected,
+                    );
+                }
             }
         }
     }

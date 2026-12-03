@@ -77,6 +77,7 @@ impl Page {
 
 type PageSurface = (AnyElement, Option<AnyElement>);
 mod account_pages;
+pub(super) mod modules;
 mod preference_pages;
 pub(crate) mod updater_section;
 
@@ -121,6 +122,7 @@ pub(super) struct Settings {
     page: Page,
     compact: bool,
     home: bool,
+    from_shortcut: bool,
     focus: FocusHandle,
     dialog_focus: FocusHandle,
     pending: Option<Destination>,
@@ -134,6 +136,7 @@ impl Settings {
         session: Entity<Session>,
         images: Entity<Images>,
         voice: Entity<Voice>,
+        initial_page: Option<Page>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -154,9 +157,10 @@ impl Settings {
             account_service: None,
             account_connect: None,
             account_page: None,
-            page: Page::default(),
+            page: initial_page.unwrap_or_default(),
             compact: window.viewport_size().width < px(800.),
-            home: window.viewport_size().width < px(800.),
+            home: initial_page.is_none() && window.viewport_size().width < px(800.),
+            from_shortcut: initial_page.is_some(),
             focus,
             dialog_focus: cx.focus_handle(),
             pending: None,
@@ -166,6 +170,10 @@ impl Settings {
         };
         settings.connect_account(cx);
         settings
+    }
+
+    pub(super) fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.request(Destination::Page(page), window, cx);
     }
 
     pub(super) fn is_home(&self) -> bool {
@@ -333,7 +341,7 @@ impl Settings {
     }
 
     fn back_destination(&self) -> Destination {
-        if self.compact && !self.home {
+        if self.compact && !self.home && !self.from_shortcut {
             Destination::Home
         } else {
             Destination::Close
@@ -632,7 +640,7 @@ impl Render for Settings {
                     .flex()
                     .flex_col()
                     .gap(px(theme.space1))
-                    .when(compact && !self.home, |copy| {
+                    .when(compact && !self.home && !self.from_shortcut, |copy| {
                         copy.items_start().child(
                             Button::new("settings-back", theme)
                                 .variant(ButtonVariant::Secondary)

@@ -11,6 +11,7 @@ pub mod preferences;
 pub mod server;
 pub mod server_settings;
 pub mod session;
+pub mod shared_media;
 pub mod soundboard;
 
 pub mod channel_actions;

@@ -3,6 +3,7 @@ use gpui_kit::prelude::FluentBuilder;
 use stonks_ui::{
     components::{Button, ButtonVariant, SettingsInput, UiCloseButton, UiDialog, UiRange},
     i18n::t_vars,
+    icons::Icon,
     Theme,
 };
 
@@ -21,13 +22,18 @@ impl MusicCard {
         if !s.active && s.error.is_none() {
             return div().into_any_element();
         }
+        let video = s.mode == MediaMode::Video;
         let narrow = width <= px(220.);
         let inline = layout == MusicLayout::Inline;
         let compact = layout == MusicLayout::Compact;
         let horizontal = layout == MusicLayout::Horizontal;
         let mut card = div()
             .id(("shared-music", entity.entity_id()))
-            .aria_label(t("voice.sharedMusicPlayer"))
+            .aria_label(t(if video {
+                "voice.sharedVideoPlayer"
+            } else {
+                "voice.sharedMusicPlayer"
+            }))
             .w_full()
             .min_w_0()
             .flex()
@@ -62,6 +68,24 @@ impl MusicCard {
                     spread_radius: px(0.),
                     inset: false,
                 }]);
+        }
+        if video && s.active {
+            if let (Some(preview), Some(detach)) = (&self.video_preview, &self.actions.detach) {
+                let detach = detach.clone();
+                card = card.child(
+                    div().relative().w_full().child(preview.clone()).child(
+                        div().absolute().top(px(4.)).right(px(4.)).child(
+                            Button::new("video-detach", theme)
+                                .variant(ButtonVariant::Secondary)
+                                .icon_button_size(26.)
+                                .leading(Icon::ExternalLink.render(theme.text, 15.))
+                                .tooltip(t("voice.popOutVideo"))
+                                .accessibility_label(t("voice.popOutVideo"))
+                                .on_click(move |_, window, cx| detach((), window, cx)),
+                        ),
+                    ),
+                );
+            }
         }
         if !s.active {
             card = card.child(
@@ -102,7 +126,7 @@ impl MusicCard {
                 self.playlist_open,
                 theme,
             )
-            .accessibility_label(format!("Open playlist, {} songs queued", s.queue.len()))
+            .accessibility_label(format!("Open playlist, {} items queued", s.queue.len()))
             .expanded(self.playlist_open)
             .on_click(move |_, window, cx| {
                 card_handle.update(cx, |this, cx| {
@@ -161,7 +185,7 @@ impl MusicCard {
                 let seek = self.render_seek(entity, theme, !inline);
                 let skip = self.command_button(
                     entity,
-                    icon_button("music-skip", "Skip song", SKIP, size, false, theme),
+                    icon_button("music-skip", "Skip", SKIP, size, false, theme),
                     MusicCommand::Skip,
                 );
                 let volume = self.render_volume(entity, size, theme, cx);
@@ -406,7 +430,11 @@ impl MusicCard {
                     .child(
                         div().min_w_0().flex_1().child(
                             SettingsInput::new(&self.url, theme)
-                                .label(t("voice.songUrl"))
+                                .label(t(if s.mode == MediaMode::Video {
+                                    "voice.videoUrl"
+                                } else {
+                                    "voice.songUrl"
+                                }))
                                 .disabled(self.actions.request.is_none()),
                         ),
                     )
@@ -609,7 +637,11 @@ impl MusicCard {
                     entity,
                     Button::new("music-stop", theme)
                         .variant(ButtonVariant::DangerSubtle)
-                        .label(t("voice.stopMusic")),
+                        .label(t(if s.mode == MediaMode::Video {
+                            "voice.stopVideo"
+                        } else {
+                            "voice.stopMusic"
+                        })),
                     MusicCommand::Stop,
                 ),
             );

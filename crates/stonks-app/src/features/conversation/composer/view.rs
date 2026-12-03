@@ -48,7 +48,7 @@ impl Render for Composer {
                     .child(notice)
             }))
             .children(self.state.error().and_then(|error| match error {
-                SubmitError::Music(error) => {
+                SubmitError::Media(error) => {
                     Some(div().text_color(theme.danger).child(error.clone()))
                 }
                 SubmitError::Send(_) => None,

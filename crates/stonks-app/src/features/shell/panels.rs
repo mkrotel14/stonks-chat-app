@@ -25,8 +25,27 @@ impl ShellView {
     }
 
     pub(super) fn open_account_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_account_settings_at(None, window, cx);
+    }
+
+    pub(super) fn open_desktop_modules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_account_settings_at(Some(crate::features::settings::Page::Desktop), window, cx);
+    }
+
+    fn open_account_settings_at(
+        &mut self,
+        page: Option<crate::features::settings::Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::features::settings::{Settings, SettingsEvent};
-        if self.account_settings.is_some() || self.session.read(cx).account_context().is_none() {
+        if let Some(settings) = &self.account_settings {
+            if let Some(page) = page {
+                settings.update(cx, |settings, cx| settings.open_page(page, window, cx));
+            }
+            return;
+        }
+        if self.session.read(cx).account_context().is_none() {
             return;
         }
         self.overlay_focus = self.overlay_focus.take().or_else(|| window.focused(cx));
@@ -40,6 +59,7 @@ impl ShellView {
                 self.session.clone(),
                 self.images.clone(),
                 self.voice.clone(),
+                page,
                 window,
                 cx,
             )
@@ -47,9 +67,9 @@ impl ShellView {
         self.account_settings_sub = Some(cx.subscribe_in(
             &settings,
             window,
-            |this, _, event: &SettingsEvent, window, cx| {
+            move |this, _, event: &SettingsEvent, window, cx| {
                 this.clear_account_settings(cx);
-                if this.focused && matches!(event, SettingsEvent::Close) {
+                if page.is_none() && this.focused && matches!(event, SettingsEvent::Close) {
                     this.compact_back(window, cx);
                 }
                 this.restore_overlay_focus(window, cx);

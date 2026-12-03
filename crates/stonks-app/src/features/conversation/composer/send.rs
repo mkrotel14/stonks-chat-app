@@ -1,5 +1,8 @@
-//! Send eligibility and revision-checked completion of text and attachment sends.
-use super::{attachments::route::SendFailure, emoji::tokens, Composer, Request, Sent};
+//! Send eligibility and revision-checked completion of chat and media submissions.
+use super::{
+    attachments::route::SendFailure, emoji::tokens, media_queue_unavailable, Composer, Request,
+    Sent,
+};
 use crate::runtime::spawn_core;
 use futures_util::future::{AbortHandle, Abortable};
 use gpui_kit::{Context, Window};
@@ -38,16 +41,17 @@ impl Composer {
                 tokens::serialize(text, &self.emoji.custom)
             });
 
-        if let Some(attempt) = self.state.begin_music(&content) {
+        if let Some(attempt) = self.state.begin_media(&content) {
             self.mentions.open = false;
             self.stop_typing(cx);
             cx.notify();
-            let unavailable = || stonks_ui::i18n::t("messages.musicQueueUnavailable");
+            let mode = attempt.mode;
+            let unavailable = move || media_queue_unavailable(mode);
             let request = self
-                .music_route
+                .media_route
                 .as_ref()
                 .ok_or_else(unavailable)
-                .and_then(|route| route(attempt.url.clone(), cx));
+                .and_then(|route| route(mode, attempt.url.clone(), cx));
             cx.spawn_in(window, async move |this, cx| {
                 let (is_current, result) = match request {
                     Ok(submission) => (
@@ -64,7 +68,7 @@ impl Composer {
                     let current = is_current.is_none_or(|check| check(cx));
                     if this
                         .state
-                        .complete_music(attempt, current.then_some(result))
+                        .complete_media(attempt, current.then_some(result))
                     {
                         this.spellcheck.invalidate();
                         this.input

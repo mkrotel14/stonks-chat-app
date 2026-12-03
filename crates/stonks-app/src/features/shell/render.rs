@@ -120,6 +120,9 @@ impl Render for ShellView {
             self.images
                 .update(cx, |images, _| images.set_sources("voice-dock", []));
         }
+        let open_desktop_modules = cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.open_desktop_modules(window, cx);
+        });
         let (dock, voice_error) = self.voice.update(cx, |voice, cx| {
             (
                 voice.dock(
@@ -133,6 +136,7 @@ impl Render for ShellView {
                     )),
                     snapshot,
                     &self.images,
+                    open_desktop_modules,
                     window,
                     cx,
                 ),

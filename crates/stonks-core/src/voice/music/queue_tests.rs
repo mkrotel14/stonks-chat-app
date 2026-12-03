@@ -1,4 +1,8 @@
-use super::*;
+use super::{queue_item as media_item, *};
+
+fn queue_item(source: String, requester: String, local_file: bool) -> MusicQueueItem {
+    media_item(source, requester, local_file, MediaMode::Music)
+}
 
 #[test]
 fn participant_departure_removes_every_song_they_own() {
@@ -14,6 +18,7 @@ fn participant_departure_removes_every_song_they_own() {
 
 fn test_item(id: usize, owner: &str) -> MusicQueueItem {
     MusicQueueItem {
+        mode: MediaMode::Music,
         id: format!("{owner}:{id}"),
         title: format!("Track {id}"),
         source_url: "https://example.com/".into(),
@@ -90,6 +95,23 @@ fn batch_insert_is_atomic_ordered_and_idempotent() {
         Ok(BatchInsert::Duplicate)
     );
     assert_eq!(queue.len(), 4);
+}
+
+#[test]
+fn mixed_media_insertions_leave_the_queue_unchanged() {
+    let video = MusicQueueItem {
+        mode: MediaMode::Video,
+        ..test_item(1, "bob")
+    };
+    let music = test_item(2, "alice");
+    let mut queue = VecDeque::from([video.clone()]);
+    assert!(insert_item(&mut queue, None, music.clone()).is_err());
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].mode, MediaMode::Video);
+
+    queue.clear();
+    assert!(insert_batch(&mut queue, None, vec![video, music]).is_err());
+    assert!(queue.is_empty());
 }
 
 #[test]

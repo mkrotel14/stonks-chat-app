@@ -3,7 +3,10 @@ use super::Composer;
 use gpui_kit::*;
 use model::{Candidate, Kind};
 use std::ops::Range;
-use stonks_core::connection::{AppSnapshot, ClientChannel};
+use stonks_core::{
+    connection::{AppSnapshot, ClientChannel},
+    voice::MediaMode,
+};
 use stonks_ui::{
     components::{avatar, Button, ButtonVariant},
     Theme,
@@ -28,9 +31,17 @@ impl Composer {
         autumn: Option<&str>,
         everyone: bool,
         roles: bool,
+        playback_available: bool,
         cx: &mut Context<Self>,
     ) {
-        let candidates = model::candidates(channel, snapshot, autumn, everyone, roles);
+        let candidates = model::candidates(
+            channel,
+            snapshot,
+            autumn,
+            everyone,
+            roles,
+            playback_available,
+        );
         if candidates != self.mentions.candidates {
             self.mentions.candidates = candidates;
             self.mentions.selected = 0;
@@ -119,11 +130,7 @@ impl Composer {
             input.focus(window, cx);
         });
         let text = self.input.read(cx).value().to_string();
-        let mention = (candidate.kind != Kind::Music).then(|| DraftMention {
-            range: range.start..range.start + label.len(),
-            label,
-            token: candidate.token,
-        });
+        let mention = candidate.into_draft_mention(range.start, label);
         self.spellcheck.invalidate();
         self.state
             .insert_mention(text, range, inserted.len(), mention);
@@ -156,7 +163,8 @@ impl Composer {
                 let label = candidate.display();
                 let glyph = match candidate.kind {
                     Kind::Role => "●",
-                    Kind::Music => "♫",
+                    Kind::Media(MediaMode::Music) => "♫",
+                    Kind::Media(MediaMode::Video) => "▶",
                     _ => "@",
                 };
                 let tint = candidate

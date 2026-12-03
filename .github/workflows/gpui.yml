@@ -18,9 +18,17 @@ on:
     branches: [main]
     paths: *gpui-paths
   workflow_dispatch:
+    inputs:
+      verify_published_modules:
+        description: Install and verify the public module catalogs on both native runners
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+env:
+  STONKS_MEDIA_PUBLIC_KEY_HEX: ${{ vars.STONKS_MEDIA_PUBLIC_KEY_HEX }}
 
 concurrency:
   group: gpui-${{ github.workflow }}-${{ github.ref }}
@@ -68,6 +76,10 @@ jobs:
         run: |
           cargo test --locked --manifest-path crates/stonks-app/Cargo.toml --all-targets
           cargo build --locked --release --manifest-path crates/stonks-app/Cargo.toml --bin stonks-app
+      - name: Verify public modules from a clean Linux data directory
+        if: ${{ inputs.verify_published_modules }}
+        run: |
+          cargo test --locked --manifest-path crates/stonks-core/Cargo.toml production_module_install_round_trip -- --ignored
       - name: Build and verify both Arch package identities
         env:
           VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
@@ -106,7 +118,7 @@ jobs:
       - name: Build and test with the Fedora 44 release SDK
         run: |
           mkdir -p fedora-artifacts
-          docker run --rm -v "$PWD:/src:ro" -v "$PWD/fedora-artifacts:/out" \
+          docker run --rm -e STONKS_MEDIA_PUBLIC_KEY_HEX -v "$PWD:/src:ro" -v "$PWD/fedora-artifacts:/out" \
             "$FEDORA_IMAGE" bash /src/packaging/gpui/fedora.sh build /out
       - name: Install and smoke-test in a fresh Fedora container
         run: |
@@ -145,7 +157,10 @@ jobs:
           if ($LASTEXITCODE) { throw 'GPUI Windows compile gate failed' }
           cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path crates/stonks-app/Cargo.toml --bin stonks-app
           if ($LASTEXITCODE) { throw 'GPUI Windows link gate failed' }
-      - name: Bundle verified media tools and smoke-test the installed Windows package
+      - name: Verify public modules from a clean Windows data directory
+        if: ${{ inputs.verify_published_modules }}
+        run: cargo test --locked --manifest-path crates/stonks-core/Cargo.toml production_module_install_round_trip -- --ignored
+      - name: Smoke-test the Windows base package without optional media tools
         shell: pwsh
         run: packaging/gpui/windows.ps1 -Mode Package
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

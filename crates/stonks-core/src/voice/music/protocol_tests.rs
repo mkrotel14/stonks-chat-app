@@ -2,6 +2,7 @@ use super::*;
 
 fn item() -> MusicQueueItem {
     MusicQueueItem {
+        mode: MediaMode::Music,
         id: "alice:track".into(),
         title: "Track".into(),
         source_url: "https://example.com/".into(),
@@ -182,6 +183,8 @@ fn legacy_music_snapshots_default_to_an_empty_queue() {
     }))
     .unwrap();
     assert!(state.queue.is_empty());
+    assert_eq!(state.mode, MediaMode::Music);
+    assert!(serde_json::to_value(&state).unwrap().get("mode").is_none());
     assert_eq!(state.playback_epoch, 0);
     assert!(!state.seeking);
 }
@@ -223,6 +226,7 @@ fn every_room_packet_retains_its_tag_and_camel_case_fields() {
                 session_id: "session".into(),
                 item_id: item.id.clone(),
                 accepted: true,
+                conflicting_mode: None,
             },
         ),
         (
@@ -331,6 +335,93 @@ fn remote_packets_cannot_populate_private_local_playback_fields() {
     .unwrap();
     assert!(item.playback_source.is_empty());
     assert!(!item.local_file);
+    assert_eq!(item.mode, MediaMode::Music);
+    assert!(serde_json::to_value(&item).unwrap().get("mode").is_none());
+}
+
+#[test]
+fn video_mode_survives_state_and_handoff_roundtrips() {
+    let current = MusicQueueItem {
+        mode: MediaMode::Video,
+        ..item()
+    };
+    let state = MusicSnapshot {
+        mode: MediaMode::Video,
+        session_id: "session".into(),
+        host_id: Some("alice".into()),
+        current_item_id: Some(current.id.clone()),
+        active: true,
+        paused: true,
+        queue: vec![MusicQueueItem {
+            id: "alice:next".into(),
+            ..current.clone()
+        }],
+        ..Default::default()
+    };
+    let handoff = MusicPacket::Handoff {
+        state: state.clone(),
+        item: current.clone(),
+    };
+    let wire = serde_json::to_value(handoff).unwrap();
+    assert_eq!(wire["state"]["mode"], "video");
+    assert_eq!(wire["state"]["queue"][0]["mode"], "video");
+    assert_eq!(wire["item"]["mode"], "video");
+    assert!(serde_json::from_value::<MusicPacket>(wire)
+        .unwrap()
+        .is_valid_inbound());
+    assert!(!MusicPacket::Handoff {
+        state: state.clone(),
+        item: item(),
+    }
+    .is_valid_inbound());
+    assert!(!MusicPacket::State {
+        state: MusicSnapshot {
+            mode: MediaMode::Music,
+            ..state
+        },
+    }
+    .is_valid_inbound());
+    assert!(!MusicPacket::AddBatch {
+        session_id: "session".into(),
+        request_id: "request".into(),
+        observed_revision: 1,
+        items: vec![
+            current,
+            MusicQueueItem {
+                id: "alice:music".into(),
+                ..item()
+            }
+        ],
+    }
+    .is_valid_inbound());
+}
+
+#[test]
+fn add_results_report_mode_conflicts_without_changing_legacy_json() {
+    let legacy = serde_json::json!({
+        "type": "add_result", "sessionId": "session", "itemId": "alice:track", "accepted": false
+    });
+    let packet: MusicPacket = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(packet.is_valid_inbound());
+    assert_eq!(serde_json::to_value(packet).unwrap(), legacy);
+    for tag in ["add_result", "add_batch_result"] {
+        let mut conflict = serde_json::json!({
+            "type": tag,
+            "sessionId": "session",
+            "itemId": "alice:track",
+            "requestId": "batch",
+            "accepted": false,
+            "stale": false,
+            "conflictingMode": "video"
+        });
+        assert!(serde_json::from_value::<MusicPacket>(conflict.clone())
+            .unwrap()
+            .is_valid_inbound());
+        conflict["accepted"] = true.into();
+        assert!(!serde_json::from_value::<MusicPacket>(conflict)
+            .unwrap()
+            .is_valid_inbound());
+    }
 }
 
 #[test]

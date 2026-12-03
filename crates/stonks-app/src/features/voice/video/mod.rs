@@ -1,4 +1,4 @@
-mod viewer;
+pub(super) mod viewer;
 
 use super::{Voice, VoicePhase};
 use gpui_kit::*;
@@ -219,7 +219,7 @@ fn deliver(active: Option<&View>, kind: Kind, frame: Option<std::sync::Arc<Video
     }
 }
 
-fn to_bgra(frame: &VideoFrame) -> Option<(u32, u32, Vec<u8>)> {
+pub(super) fn to_bgra(frame: &VideoFrame) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != frame.rgba.len() {
         return None;

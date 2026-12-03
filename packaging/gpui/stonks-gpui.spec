@@ -23,6 +23,8 @@ Requires:       gstreamer1-plugins-good%{?_isa} >= 1.28
 Requires:       gstreamer1-plugins-bad-free%{?_isa} >= 1.28
 Requires:       pipewire-gstreamer%{?_isa}
 Requires:       pipewire-utils
+Requires:       /usr/bin/tar
+Requires:       /usr/bin/bsdtar
 Requires:       vulkan-loader%{?_isa}
 Requires:       libxkbcommon-x11%{?_isa}
 Requires:       fontconfig%{?_isa}
@@ -33,7 +35,7 @@ Requires:       libX11%{?_isa}, libXfixes%{?_isa}, libXdamage%{?_isa}
 Requires:       libXrandr%{?_isa}, libXcomposite%{?_isa}, libXext%{?_isa}
 Recommends:     mesa-vulkan-drivers%{?_isa}
 Recommends:     pipewire-pulseaudio
-Suggests:       ffmpeg-free, yt-dlp, deno
+
 
 %description
 Native GPUI desktop client for Stoat, with chat, media playback and voice.

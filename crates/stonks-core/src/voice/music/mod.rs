@@ -20,7 +20,7 @@ use livekit::{
         prelude::{AudioSourceOptions, RtcAudioSource},
     },
 };
-pub use protocol::{MusicQueueItem, MusicSnapshot};
+pub use protocol::{MediaMode, MusicQueueItem, MusicSnapshot};
 use runtime::MusicRuntime;
 use std::sync::Arc;
 use tokio::{
@@ -30,7 +30,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(super) enum Operation {
-    Append(String),
+    Append(MediaMode, String),
     Control(
         String,
         Option<String>,
@@ -41,6 +41,16 @@ pub(super) enum Operation {
     ),
 }
 pub(super) type Command = (Operation, oneshot::Sender<Result<(), String>>);
+
+fn playback_publish_options(source: TrackSource) -> TrackPublishOptions {
+    TrackPublishOptions {
+        source,
+        // LiveKit's default stream grouping depends on source. Keep the shared
+        // audio and video in one WebRTC stream without changing their grants.
+        stream: "stonks-shared-playback".into(),
+        ..Default::default()
+    }
+}
 
 async fn ensure_publisher(room: &Room, runtime: &Mutex<MusicRuntime>) -> Result<(), String> {
     let gate = runtime.lock().await.publisher_gate.clone();
@@ -56,10 +66,7 @@ async fn ensure_publisher(room: &Room, runtime: &Mutex<MusicRuntime>) -> Result<
     let publication = participant
         .publish_track(
             LocalTrack::Audio(track),
-            TrackPublishOptions {
-                source: TrackSource::Microphone,
-                ..Default::default()
-            },
+            playback_publish_options(TrackSource::Microphone),
         )
         .await
         .map_err(|_| "Could not publish the music track.")?;
@@ -99,6 +106,7 @@ pub(super) async fn run(
     sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sync_attempts = 3;
     let mut runtime_reconciling = false;
+    let mut module_changes = crate::shared_media::changed();
     let event_loop = async {
         loop {
             tokio::select! {
@@ -131,8 +139,13 @@ pub(super) async fn run(
                         for (_, task) in locked.resolver_tasks.drain() { task.abort(); }
                         locked.resolver_generations.clear();
                         if locked.snapshot.host_id.as_deref() == Some(&local) {
-                            // The host drains via the normal stop path and broadcasts inactive state.
-                            if let Some(commands) = &locked.commands { let _ = commands.send(host::MusicCommand::Stop); }
+                            if let Some(commands) = &locked.commands {
+                                // The host drains via the normal stop path and broadcasts inactive state.
+                                let _ = commands.send(host::MusicCommand::Stop);
+                            } else if locked.snapshot.revision == 0 {
+                                // Cancelling a startup can leave its unadvertised loading reservation.
+                                locked.set_snapshot(MusicSnapshot::default());
+                            }
                         }
                         drop(locked);
                         stop_publisher(&room, &runtime).await;
@@ -155,6 +168,15 @@ pub(super) async fn run(
                         }
                     }
                 }
+                Ok(()) = module_changes.changed() => {
+                    if !crate::shared_media::status().playback {
+                        // On Unix a decoder can keep running after its executable was removed.
+                        let locked = runtime.lock().await;
+                        if let Some(commands) = &locked.commands {
+                            let _ = commands.send(host::MusicCommand::Stop);
+                        }
+                    }
+                }
                 _ = jobs.join_next(), if !jobs.is_empty() => {},
                 command = inbox.recv(), if jobs.is_empty() => {
                     let Some((operation, reply)) = command else { break true; };
@@ -168,8 +190,11 @@ pub(super) async fn run(
                     let runtime = runtime.clone();
                     jobs.spawn(async move {
                         let result = match operation {
-                            Operation::Append(_) if !state.can_speak => Err("You do not have permission to play music in this call.".into()),
-                            Operation::Append(source) => commands::append(room, runtime, source).await,
+                            Operation::Append(mode, _) if !state.can_speak => Err(match mode {
+                                MediaMode::Music => "You do not have permission to play music in this call.",
+                                MediaMode::Video => "You do not have permission to play video in this call.",
+                            }.into()),
+                            Operation::Append(mode, source) => commands::append(room, runtime, mode, source).await,
                             Operation::Control(action, item, target, revision, epoch, request) => commands::control(room, runtime, action, item, target, revision, epoch, request).await,
                         };
                         let _ = reply.send(result);

@@ -1,12 +1,17 @@
 //! Queue item construction and ownership rules, independent of the LiveKit host worker.
-use super::protocol::{public_source_url, queue_is_bounded, MusicQueueItem};
+use super::protocol::{public_source_url, queue_is_bounded, MediaMode, MusicQueueItem};
 use std::{
     collections::VecDeque,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(super) fn queue_item(source: String, requester: String, local_file: bool) -> MusicQueueItem {
+pub(super) fn queue_item(
+    source: String,
+    requester: String,
+    local_file: bool,
+    mode: MediaMode,
+) -> MusicQueueItem {
     let id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -16,15 +21,22 @@ pub(super) fn queue_item(source: String, requester: String, local_file: bool) ->
             .file_stem()
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
-            .unwrap_or("Local audio")
+            .unwrap_or(match mode {
+                MediaMode::Music => "Local audio",
+                MediaMode::Video => "Local video",
+            })
             .to_owned()
     } else {
         url::Url::parse(&source)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_owned))
-            .unwrap_or_else(|| "Queued track".into())
+            .unwrap_or_else(|| match mode {
+                MediaMode::Music => "Queued track".into(),
+                MediaMode::Video => "Queued video".into(),
+            })
     };
     MusicQueueItem {
+        mode,
         id: format!("{requester}:{id}"),
         title,
         source_url: if local_file {
@@ -53,6 +65,24 @@ pub(in crate::voice) enum QueueInsert {
 pub(in crate::voice) struct QueueFull;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ModeConflict(pub(super) MediaMode);
+
+impl ModeConflict {
+    pub(super) fn message(self) -> &'static str {
+        match self.0 {
+            MediaMode::Music => "Stop playback or let the music queue finish before adding video.",
+            MediaMode::Video => "Stop playback or let the video queue finish before adding music.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AddRejection {
+    Full,
+    ModeConflict(ModeConflict),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::voice) enum BatchInsert {
     Added,
     Duplicate,
@@ -62,6 +92,7 @@ pub(in crate::voice) enum BatchInsert {
 pub(in crate::voice) enum BatchInsertError {
     Full,
     Stale,
+    ModeConflict(MediaMode),
 }
 
 pub(super) fn insert_item(

@@ -217,12 +217,12 @@ impl ShellView {
         let voice = cx.new(|cx| crate::features::voice::Voice::new(cx));
         composer.update(cx, |composer, _| {
             let voice = voice.downgrade();
-            composer.music_route = Some(std::rc::Rc::new(move |url, cx| {
+            composer.media_route = Some(std::rc::Rc::new(move |mode, url, cx| {
                 let (call, result) = voice
-                    .update(cx, |voice, cx| voice.request_music(url, cx))
-                    .map_err(|_| stonks_ui::i18n::t("messages.musicQueueUnavailable"))??;
+                    .update(cx, |voice, cx| voice.request_media(mode, url, cx))
+                    .map_err(|_| composer::media_queue_unavailable(mode))??;
                 let voice = voice.clone();
-                Ok(composer::MusicSubmission {
+                Ok(composer::MediaSubmission {
                     result,
                     is_current: Box::new(move |cx| {
                         voice
@@ -233,6 +233,8 @@ impl ShellView {
             }));
         });
         let voice_observe = cx.observe(&voice, |_, _, cx| cx.notify());
+        let modules = crate::features::settings::modules::Modules::prepare(cx);
+        let modules_observe = cx.observe(&modules, |_, _, cx| cx.notify());
         let preferences_observe =
             cx.observe_global::<crate::preferences::NativePreferences>(|this, cx| {
                 // Withdraw old previews when the privacy settings change.
@@ -319,6 +321,7 @@ impl ShellView {
             shell_error: None,
             voice,
             _voice_observe: voice_observe,
+            _modules_observe: modules_observe,
             policy,
             message_panel,
             _panel_sub: panel_sub,

@@ -151,6 +151,7 @@ pub(super) fn desktop(theme: &Theme, window: &Window, cx: &Context<super::State>
         rows(theme, "desktop", &["startMinimized"])
     };
     div()
+        .child(super::super::modules::render(cx))
         .child(
             settings_section(theme, &t("settings.desktop.behaviour")).child(
                 div()

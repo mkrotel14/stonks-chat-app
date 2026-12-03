@@ -1,4 +1,6 @@
 //! Native port of Tauri's MusicCard. The voice parent owns playback and persistence.
+mod player_window;
+mod preview;
 pub(super) mod session;
 mod view;
 
@@ -10,6 +12,7 @@ use gpui_kit::{
     *,
 };
 use std::{rc::Rc, sync::Arc};
+use stonks_core::voice::MediaMode;
 use stonks_ui::i18n::t;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -21,8 +24,9 @@ pub(crate) enum MusicLayout {
     Inline,
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct MusicSnapshot {
+    pub mode: MediaMode,
     pub active: bool,
     pub loading: bool,
     pub paused: bool,
@@ -42,7 +46,7 @@ pub(crate) struct MusicSnapshot {
     pub queue: Vec<MusicQueueItem>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct MusicQueueItem {
     pub id: String,
     pub title: String,
@@ -76,12 +80,14 @@ pub(crate) struct MusicActions {
     pub control: Option<Handler<MusicCommand>>,
     pub seek: Option<Handler<MusicSeek>>,
     pub volume: Option<Handler<u8>>,
-    pub request: Option<Handler<String>>,
+    pub request: Option<Handler<(MediaMode, String)>>,
+    pub detach: Option<Handler<()>>,
 }
 
 pub(crate) struct MusicCard {
     snapshot: MusicSnapshot,
     actions: MusicActions,
+    video_preview: Option<Entity<preview::Preview>>,
     seek: Entity<SliderState>,
     volume: Entity<SliderState>,
     url: Entity<InputState>,
@@ -135,6 +141,7 @@ impl MusicCard {
         Self {
             snapshot: MusicSnapshot::default(),
             actions,
+            video_preview: None,
             seek,
             volume,
             url,
@@ -148,6 +155,12 @@ impl MusicCard {
             dialog_focus: cx.focus_handle(),
             opener: None,
         }
+    }
+
+    pub(super) fn has_video_preview(&self) -> bool {
+        self.snapshot.active
+            && self.snapshot.mode == MediaMode::Video
+            && self.video_preview.is_some()
     }
 
     pub(super) fn visible(&self) -> bool {
@@ -192,6 +205,15 @@ impl MusicCard {
         }
         if !next.active && next.error.is_none() && self.playlist_open {
             self.close_playlist(window, cx);
+        }
+        if next.mode != self.snapshot.mode {
+            let key = if next.mode == MediaMode::Video {
+                "voice.pasteVideoLink"
+            } else {
+                "voice.pasteMusicLink"
+            };
+            self.url
+                .update(cx, |input, cx| input.set_placeholder(t(key), window, cx));
         }
         self.snapshot = next;
         cx.notify();
@@ -274,7 +296,7 @@ impl MusicCard {
         if self.playlist_open && !self.snapshot.busy {
             let url = self.url.read(cx).value();
             if let (Some(handler), Some(url)) = (self.actions.request.clone(), request_url(&url)) {
-                handler(url.to_owned(), window, cx);
+                handler((self.snapshot.mode, url.to_owned()), window, cx);
             }
         }
     }

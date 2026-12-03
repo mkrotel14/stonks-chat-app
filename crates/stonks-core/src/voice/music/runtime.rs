@@ -1,11 +1,11 @@
 use super::{
     host::MusicCommand,
-    protocol::{MusicQueueItem, MusicSnapshot},
-    queue::{BatchInsert, BatchInsertError, QueueFull, QueueInsert},
+    protocol::{MediaMode, MusicQueueItem, MusicSnapshot},
+    queue::{AddRejection, BatchInsert, BatchInsertError, ModeConflict},
     resolver::ResolvedMedia,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{atomic::AtomicU8, Arc},
 };
 use tokio::{
@@ -13,11 +13,20 @@ use tokio::{
     task::JoinHandle,
 };
 
+const RECENTLY_CLOSED_SESSIONS: usize = 16;
+
+pub(super) struct ClosedSession {
+    session_id: String,
+    host_id: Option<String>,
+    revision: u64,
+}
+
 pub(in crate::voice) struct MusicRuntime {
     pub(super) updates: tokio::sync::watch::Sender<MusicSnapshot>,
     pub(super) publisher_gate: Arc<Mutex<()>>,
     pub(super) provisional_host: bool,
     pub(super) reconnect_host: Option<MusicSnapshot>,
+    pub(super) closed_sessions: VecDeque<ClosedSession>,
     pub(super) publisher: Option<(livekit::prelude::TrackSid, JoinHandle<()>)>,
     pub(super) output_volume: u8,
     pub(super) voice: Option<tokio::sync::watch::Receiver<super::VoiceSnapshot>>,
@@ -34,7 +43,7 @@ pub(in crate::voice) struct MusicRuntime {
     pub(super) next_resolver_generation: u64,
     pub(super) import_generation: u64,
     pub(super) pending_additions:
-        HashMap<String, tokio::sync::oneshot::Sender<Result<QueueInsert, QueueFull>>>,
+        HashMap<String, tokio::sync::oneshot::Sender<Result<(), AddRejection>>>,
     pub(super) pending_imports:
         HashMap<String, tokio::sync::oneshot::Sender<Result<BatchInsert, BatchInsertError>>>,
     pub(super) pending_seeks: HashMap<String, tokio::sync::oneshot::Sender<bool>>,
@@ -49,6 +58,7 @@ impl Default for MusicRuntime {
             publisher_gate: Arc::default(),
             provisional_host: false,
             reconnect_host: None,
+            closed_sessions: VecDeque::new(),
             publisher: None,
             voice: None,
             output_volume: 100,
@@ -74,7 +84,55 @@ impl Default for MusicRuntime {
 }
 
 impl MusicRuntime {
+    pub(super) fn check_mode(&self, requested: MediaMode) -> Result<(), ModeConflict> {
+        let state = &self.snapshot;
+        if (state.active
+            || state.paused
+            || state.loading
+            || state.current_item_id.is_some()
+            || !state.queue.is_empty())
+            && state.mode != requested
+        {
+            return Err(ModeConflict(state.mode));
+        }
+        Ok(())
+    }
+
+    pub(super) fn discard_item(&mut self, item_id: &str) {
+        self.owned_items.remove(item_id);
+        self.owned_sources.remove(item_id);
+        self.prepared_media.remove(item_id);
+        self.resolver_generations.remove(item_id);
+        self.pending_additions.remove(item_id);
+        if let Some(task) = self.resolver_tasks.remove(item_id) {
+            task.abort();
+        }
+    }
+
+    pub(super) fn is_stale_closed_session(&self, state: &MusicSnapshot) -> bool {
+        // The current session has its own revision and reconnect rules. Retain
+        // recent stop fences after it changes, so an older ID can't win again.
+        state.active
+            && state.session_id != self.snapshot.session_id
+            && self.closed_sessions.iter().any(|closed| {
+                closed.session_id == state.session_id
+                    && (closed.host_id == state.host_id || closed.revision >= state.revision)
+            })
+    }
+
     pub(super) fn set_snapshot(&mut self, state: MusicSnapshot) {
+        if !state.active && !state.session_id.is_empty() {
+            self.closed_sessions
+                .retain(|closed| closed.session_id != state.session_id);
+            self.closed_sessions.push_back(ClosedSession {
+                session_id: state.session_id.clone(),
+                host_id: state.host_id.clone(),
+                revision: state.revision,
+            });
+            if self.closed_sessions.len() > RECENTLY_CLOSED_SESSIONS {
+                self.closed_sessions.pop_front();
+            }
+        }
         self.provisional_host = false;
         if !state.active
             || self.reconnect_host.as_ref().is_some_and(|before| {
@@ -108,15 +166,7 @@ impl MusicRuntime {
 }
 
 pub(super) async fn discard_requested_item(runtime: &Arc<Mutex<MusicRuntime>>, item_id: &str) {
-    let mut runtime = runtime.lock().await;
-    runtime.owned_items.remove(item_id);
-    runtime.owned_sources.remove(item_id);
-    runtime.prepared_media.remove(item_id);
-    runtime.resolver_generations.remove(item_id);
-    runtime.pending_additions.remove(item_id);
-    if let Some(task) = runtime.resolver_tasks.remove(item_id) {
-        task.abort();
-    }
+    runtime.lock().await.discard_item(item_id);
 }
 
 pub(super) fn import_observation_is_current(
@@ -141,4 +191,59 @@ pub(super) fn resolver_generation_is_current(
     runtime.generation == host_generation
         && runtime.resolver_generations.get(item_id) == Some(&resolver_generation)
         && runtime.owned_sources.contains_key(item_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voice::music::queue::queue_item;
+
+    #[test]
+    fn shared_queue_keeps_its_mode_while_loading_playing_paused_or_pending() {
+        for (mode, other) in [
+            (MediaMode::Music, MediaMode::Video),
+            (MediaMode::Video, MediaMode::Music),
+        ] {
+            let queued = queue_item(
+                "https://example.com/next".into(),
+                "alice".into(),
+                false,
+                mode,
+            );
+            let mut runtime = MusicRuntime::default();
+            for state in [
+                MusicSnapshot {
+                    active: true,
+                    loading: true,
+                    mode,
+                    ..Default::default()
+                },
+                MusicSnapshot {
+                    active: true,
+                    mode,
+                    ..Default::default()
+                },
+                MusicSnapshot {
+                    active: true,
+                    paused: true,
+                    mode,
+                    ..Default::default()
+                },
+                MusicSnapshot {
+                    queue: vec![queued],
+                    mode,
+                    ..Default::default()
+                },
+            ] {
+                runtime.set_snapshot(state);
+                assert_eq!(runtime.check_mode(mode), Ok(()));
+                assert_eq!(runtime.check_mode(other), Err(ModeConflict(mode)));
+            }
+            runtime.set_snapshot(MusicSnapshot {
+                mode,
+                ..Default::default()
+            });
+            assert_eq!(runtime.check_mode(other), Ok(()));
+        }
+    }
 }

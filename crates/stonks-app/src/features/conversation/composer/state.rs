@@ -2,6 +2,7 @@
 use super::attachments::{Attachment, PickedAttachment, MAX_ATTACHMENTS};
 use super::mentions::{self, DraftMention};
 use std::{collections::HashMap, ops::Range};
+use stonks_core::voice::MediaMode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReplyDraft {
@@ -19,7 +20,7 @@ struct Retry {
 }
 
 pub(super) enum SubmitError {
-    Music(String),
+    Media(String),
     Send(String),
 }
 
@@ -34,7 +35,7 @@ struct Draft {
     files: Vec<PickedAttachment>,
     picker_error: Option<String>,
     inflight: Option<Attempt>,
-    music: Option<u64>,
+    media: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -49,8 +50,9 @@ pub struct Attempt {
     revision: u64,
 }
 
-pub(super) struct MusicAttempt {
+pub(super) struct MediaAttempt {
     pub channel: String,
+    pub mode: MediaMode,
     pub url: String,
     id: u64,
     revision: u64,
@@ -111,7 +113,7 @@ impl ComposerState {
     }
     pub fn sending_here(&self) -> bool {
         self.active_draft()
-            .is_some_and(|draft| draft.inflight.is_some() || draft.music.is_some())
+            .is_some_and(|draft| draft.inflight.is_some() || draft.media.is_some())
     }
     pub fn can_send(&self) -> bool {
         self.active.is_some()
@@ -193,7 +195,7 @@ impl ComposerState {
             draft.revision = draft.revision.wrapping_add(1);
             mentions::reconcile(&draft.text, &text, &mut draft.mentions);
             draft.text = text;
-            if matches!(draft.error, Some(SubmitError::Music(_))) {
+            if matches!(draft.error, Some(SubmitError::Media(_))) {
                 draft.error = None;
             }
         }
@@ -233,37 +235,38 @@ impl ComposerState {
         self.active = channel;
     }
 
-    pub(super) fn begin_music(&mut self, content: &str) -> Option<MusicAttempt> {
+    pub(super) fn begin_media(&mut self, content: &str) -> Option<MediaAttempt> {
         if !self.can_send() || !self.files().is_empty() {
             return None;
         }
-        let url = music_command_url(content)?.to_owned();
+        let (mode, url) = media_command(content)?;
         let channel = self.active.clone()?;
         let draft = self.drafts.get_mut(&channel)?;
         self.next_attempt = self.next_attempt.wrapping_add(1);
-        draft.music = Some(self.next_attempt);
+        draft.media = Some(self.next_attempt);
         draft.error = None;
-        Some(MusicAttempt {
+        Some(MediaAttempt {
             channel,
-            url,
+            mode,
+            url: url.to_owned(),
             id: self.next_attempt,
             revision: draft.revision,
             navigation: self.navigation,
         })
     }
 
-    pub(super) fn complete_music(
+    pub(super) fn complete_media(
         &mut self,
-        attempt: MusicAttempt,
+        attempt: MediaAttempt,
         result: Option<Result<(), String>>,
     ) -> bool {
         let Some(draft) = self.drafts.get_mut(&attempt.channel) else {
             return false;
         };
-        if draft.music != Some(attempt.id) {
+        if draft.media != Some(attempt.id) {
             return false;
         }
-        draft.music = None;
+        draft.media = None;
         if self.navigation != attempt.navigation || draft.revision != attempt.revision {
             return false;
         }
@@ -277,7 +280,7 @@ impl ComposerState {
                 true
             }
             Some(Err(error)) => {
-                draft.error = Some(SubmitError::Music(error));
+                draft.error = Some(SubmitError::Media(error));
                 false
             }
             None => false,
@@ -299,7 +302,7 @@ impl ComposerState {
         }
         let channel = self.active.clone()?;
         let draft = self.drafts.get_mut(&channel)?;
-        if draft.files.is_empty() && music_command_url(&content).is_some() {
+        if draft.files.is_empty() && media_command(&content).is_some() {
             return None;
         }
         let content = content.trim_end().to_owned();
@@ -384,18 +387,19 @@ impl ComposerState {
     }
 }
 
-// Mirror Tauri's musicCommandUrl classification, not URL or file validation.
-fn music_command_url(content: &str) -> Option<&str> {
+// Classify sources like Tauri's musicCommandUrl; the queue validates them.
+fn media_command(content: &str) -> Option<(MediaMode, &str)> {
     fn whitespace(c: char) -> bool {
         (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
     }
-    let Some(command) = content.get(..6) else {
+    let (command, argument) = content.split_once(whitespace)?;
+    let mode = if command.eq_ignore_ascii_case("@music") {
+        MediaMode::Music
+    } else if command.eq_ignore_ascii_case("@video") {
+        MediaMode::Video
+    } else {
         return None;
     };
-    let argument = &content[6..];
-    if !command.eq_ignore_ascii_case("@music") || !argument.starts_with(whitespace) {
-        return None;
-    }
     let argument = argument.trim_matches(whitespace);
     if argument.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
         return None;
@@ -409,18 +413,24 @@ fn music_command_url(content: &str) -> Option<&str> {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
     {
-        return (!url.is_empty() && !url.contains(whitespace)).then_some(argument);
+        return (!url.is_empty() && !url.contains(whitespace)).then_some((mode, argument));
     }
     let path = lower.strip_prefix('/').or_else(|| match lower.as_bytes() {
         [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => Some(&lower[3..]),
         _ => None,
     });
+    let extensions: &[&str] = match mode {
+        MediaMode::Music => &[".mp3", ".wav", ".flac", ".ogg", ".oga", ".m4a", ".aac"],
+        MediaMode::Video => &[
+            ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".mpg", ".mpeg", ".ogv",
+        ],
+    };
     path.is_some_and(|path| {
-        [".mp3", ".wav", ".flac", ".ogg", ".oga", ".m4a", ".aac"]
-            .into_iter()
-            .any(|ext| path.strip_suffix(ext).is_some_and(|stem| !stem.is_empty()))
+        extensions
+            .iter()
+            .any(|&ext| path.strip_suffix(ext).is_some_and(|stem| !stem.is_empty()))
     })
-    .then_some(argument)
+    .then_some((mode, argument))
 }
 
 #[cfg(test)]
@@ -648,7 +658,10 @@ mod tests {
             "@Music C:\\Music\\song.mp3",
             "@Music z:/song.oga",
         ] {
-            assert!(music_command_url(content).is_some(), "{content:?}");
+            assert!(
+                matches!(media_command(content), Some((MediaMode::Music, _))),
+                "{content:?}"
+            );
         }
         for content in [
             " @Music https://example.test/track",
@@ -662,56 +675,112 @@ mod tests {
             "@Music relative.mp3",
             "@Music not-a-url",
         ] {
-            assert!(music_command_url(content).is_none(), "{content:?}");
+            assert!(media_command(content).is_none(), "{content:?}");
         }
     }
 
     #[test]
-    fn music_failure_preserves_draft_and_never_begins_chat_send() {
-        let command = "@Music https://example.test/track  ";
-        let mut state = active("a", command);
-        state.set_reply(Some(reply("target")));
-        assert!(state
-            .begin_with_content(command.into(), || panic!("must not allocate a send key"))
-            .is_none());
-        let attempt = state.begin_music(command).unwrap();
-        assert_eq!(attempt.url, "https://example.test/track");
-        assert!(state.sending_here());
-        assert!(!state.complete_music(attempt, Some(Err("failed".into()))));
-        assert!(!state.sending_here());
-        assert!(matches!(state.error(), Some(SubmitError::Music(error)) if error == "failed"));
-        assert_eq!(state.value(), command);
-        assert_eq!(state.reply(), Some(&reply("target")));
-
-        state.finish_pick(state.navigation(), Ok(vec![picked(1)]));
-        let attempt = state
-            .begin_with_content(command.into(), || "chat-key".into())
-            .unwrap();
-        assert_eq!(attempt.content, command.trim_end());
-        assert_eq!(attempt.files.len(), 1);
-        assert!(state.error().is_none());
+    fn video_classification_preserves_the_source_and_uses_video_extensions() {
+        for (content, source) in [
+            (
+                "@vIdEo\t' HTTP://example.test/stream '  ",
+                "HTTP://example.test/stream",
+            ),
+            (
+                "@Video https://example.test/watch",
+                "https://example.test/watch",
+            ),
+            ("@Video\n/home/user/clip.MKV", "/home/user/clip.MKV"),
+            (
+                "@Video \"/home/user/clip with spaces.webm\"",
+                "/home/user/clip with spaces.webm",
+            ),
+            ("@Video C:\\Videos\\clip.mp4", "C:\\Videos\\clip.mp4"),
+            ("@Video z:/clip.ogv", "z:/clip.ogv"),
+        ] {
+            assert_eq!(media_command(content), Some((MediaMode::Video, source)));
+        }
+        for content in [
+            " @Video https://example.test/watch",
+            "Watch @Video https://example.test/watch",
+            "@Videos https://example.test/watch",
+            "@Video",
+            "@Video https://",
+            "@Video https://example.test/a b",
+            "@Video https://example.test/watch\ncomment",
+            "@Video relative.mp4",
+            "@Video /home/user/song.mp3",
+            "@Video file:///home/user/clip.mp4",
+        ] {
+            assert!(media_command(content).is_none(), "{content:?}");
+            let mut state = active("a", content);
+            assert!(state.begin_media(content).is_none());
+            assert!(state
+                .begin_with_content(content.into(), || "chat-key".into())
+                .is_some());
+        }
     }
 
     #[test]
-    fn music_success_clears_only_the_current_unchanged_draft() {
-        let command = "@Music https://example.test/track";
-        let mut state = active("a", command);
-        let attempt = state.begin_music(command).unwrap();
-        state.activate(Some("b".into()), command.into());
-        state.activate(Some("a".into()), String::new());
-        assert!(!state.complete_music(attempt, Some(Ok(()))));
-        assert_eq!(state.value(), command);
-        let attempt = state.begin_music(command).unwrap();
-        state.edit("new draft".into());
-        assert!(!state.complete_music(attempt, Some(Ok(()))));
-        assert_eq!(state.value(), "new draft");
-        state.edit(command.into());
-        let attempt = state.begin_music(command).unwrap();
-        assert!(!state.complete_music(attempt, None));
-        assert_eq!(state.value(), command);
-        let attempt = state.begin_music(command).unwrap();
-        assert!(state.complete_music(attempt, Some(Ok(()))));
-        assert_eq!(state.value(), "");
+    fn media_failure_preserves_draft_and_never_begins_chat_send() {
+        for (command, mode) in [
+            ("@Music https://example.test/track  ", MediaMode::Music),
+            ("@Video https://example.test/track  ", MediaMode::Video),
+        ] {
+            let mut state = active("a", command);
+            state.set_reply(Some(reply("target")));
+            assert!(state
+                .begin_with_content(command.into(), || panic!("must not allocate a send key"))
+                .is_none());
+            let attempt = state.begin_media(command).unwrap();
+            assert_eq!(attempt.mode, mode);
+            assert_eq!(attempt.url, "https://example.test/track");
+            assert!(state.sending_here());
+            assert!(state.begin_media(command).is_none());
+            assert!(!state.complete_media(attempt, Some(Err("failed".into()))));
+            assert!(!state.sending_here());
+            assert!(matches!(state.error(), Some(SubmitError::Media(error)) if error == "failed"));
+            assert_eq!(state.value(), command);
+            assert_eq!(state.reply(), Some(&reply("target")));
+
+            state.finish_pick(state.navigation(), Ok(vec![picked(1)]));
+            assert!(state.begin_media(command).is_none());
+            let attempt = state
+                .begin_with_content(command.into(), || "chat-key".into())
+                .unwrap();
+            assert_eq!(attempt.content, command.trim_end());
+            assert_eq!(attempt.files.len(), 1);
+            assert!(state.error().is_none());
+        }
+    }
+
+    #[test]
+    fn media_completion_applies_only_to_the_current_unchanged_draft() {
+        for command in [
+            "@Music https://example.test/track",
+            "@Video https://example.test/watch",
+        ] {
+            let mut state = active("a", command);
+            let attempt = state.begin_media(command).unwrap();
+            state.activate(Some("b".into()), command.into());
+            state.activate(Some("a".into()), String::new());
+            assert!(!state.complete_media(attempt, Some(Ok(()))));
+            assert_eq!(state.value(), command);
+            for result in [Ok(()), Err("late error".into())] {
+                let attempt = state.begin_media(command).unwrap();
+                state.edit("new draft".into());
+                assert!(!state.complete_media(attempt, Some(result)));
+                assert_eq!(state.value(), "new draft");
+                assert!(state.error().is_none());
+                state.edit(command.into());
+            }
+            let attempt = state.begin_media(command).unwrap();
+            assert!(!state.complete_media(attempt, None));
+            assert_eq!(state.value(), command);
+            let attempt = state.begin_media(command).unwrap();
+            assert!(state.complete_media(attempt, Some(Ok(()))));
+            assert_eq!(state.value(), "");
+        }
     }
 
     #[test]

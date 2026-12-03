@@ -108,6 +108,7 @@ impl Voice {
         let (music_jobs, music_inbox) = mpsc::channel(1);
         let (music_state, mut music_updates) =
             watch::channel(stonks_core::voice::MusicSnapshot::default());
+        let (media_preview, media_frames) = video::viewer::FrameFeed::channel();
         let (stop, stopped) = oneshot::channel();
         let (controls, inbox) = mpsc::channel(1);
         let (sounds, plays) = mpsc::channel(SOUNDBOARD_CAPACITY);
@@ -132,7 +133,7 @@ impl Voice {
             },
             camera,
             video: view,
-            music: music::session::Music::new(music_jobs),
+            music: music::session::Music::new(music_jobs, media_frames),
         });
         let id = id.to_owned();
         let preferences = cx.global::<crate::preferences::NativePreferences>().clone();
@@ -152,7 +153,7 @@ impl Voice {
                 viewing,
             ),
             updates,
-            (music_inbox, music_state),
+            (music_inbox, music_state, media_preview),
             preferences,
             self.listening.gains.clone(),
         ));
@@ -164,7 +165,7 @@ impl Voice {
                     Ok(()) = music_updates.changed() => {
                         let playback = music_updates.borrow_and_update().clone();
                         if this.update(cx, |this, cx| {
-                            if let Some(call) = &mut this.call { call.music.playback = playback; }
+                            if let Some(call) = &mut this.call { call.music.set_playback(playback, cx); }
                             cx.notify();
                         }).is_err() { return; }
                         continue;
@@ -211,7 +212,7 @@ impl Voice {
                                 .as_ref()
                                 .is_some_and(|s| s.phase == VoicePhase::Connected)
                             {
-                                call.music.reset_card();
+                                call.music.reset_card(cx);
                                 call.screen.setup = None;
                                 call.camera.clear_setup(cx);
                             }
@@ -244,6 +245,7 @@ impl Voice {
             }
             let _ = this.update(cx, |this, cx| {
                 if let Some(mut call) = this.call.take() {
+                    call.music.reset_card(cx);
                     call.camera.clear_setup(cx);
                     if !call.hidden {
                         this.error = result.err();
@@ -299,7 +301,7 @@ impl Voice {
         if let Some(call) = &mut self.call {
             stonks_core::voice::diagnostics::record(format_args!("call.reset_requested"));
             call.hidden = true;
-            call.music.reset_card();
+            call.music.reset_card(cx);
             call.camera.clear_setup(cx);
             call.stop.take();
         }
@@ -314,7 +316,7 @@ impl Voice {
         self.close_viewer(cx);
         if let Some(call) = &mut self.call {
             call.camera.clear_setup(cx);
-            call.music.reset_card();
+            call.music.reset_card(cx);
             if let Some(stop) = call.stop.take() {
                 stonks_core::voice::diagnostics::record(format_args!("call.leave_requested"));
                 let _ = stop.send(());
@@ -353,9 +355,10 @@ async fn run(
         mpsc::UnboundedReceiver<video::View>,
     ),
     updates: watch::Sender<Option<VoiceSnapshot>>,
-    (music_jobs, music_updates): (
+    (music_jobs, music_updates, media_preview): (
         mpsc::Receiver<music::session::Job>,
         watch::Sender<stonks_core::voice::MusicSnapshot>,
+        video::viewer::FrameFeed,
     ),
     preferences: crate::preferences::NativePreferences,
     listening_gains: VoiceListeningGains,
@@ -402,7 +405,7 @@ async fn run(
         let screens = screens::run(&room, screen, &cues);
         let camera = camera::run(&room, camera);
         let video = video::run(&room, video);
-        let music = music::session::run(&room, music_jobs, music_updates);
+        let music = music::session::run(&room, music_jobs, music_updates, media_preview);
         // Feature workers borrow the room but do not own its lifetime. In particular,
         // a side stream may close before the core publishes the terminal snapshot.
         let auxiliaries = async {

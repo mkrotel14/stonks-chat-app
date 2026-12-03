@@ -50,6 +50,7 @@ impl ShellView {
             };
             let can_mention_everyone = allows(1 << 37);
             let can_mention_roles = allows(1 << 38);
+            let playback_available = crate::features::settings::modules::playback_available(cx);
             self.composer.update(cx, |composer, cx| {
                 composer.set_channel(
                     channel.id.clone(),
@@ -64,6 +65,7 @@ impl ShellView {
                     deployment.and_then(|server| server.endpoints.autumn.as_deref()),
                     can_mention_everyone, // MentionEveryone also gates @online.
                     can_mention_roles,    // MentionRoles.
+                    playback_available,
                     cx,
                 );
             });

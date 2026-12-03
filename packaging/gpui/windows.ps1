@@ -51,40 +51,20 @@ $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
 
 $setup = Join-Path $out "Stonks.GPUI_${version}_x64-setup.exe"
 $state = Join-Path $env:RUNNER_TEMP "gpui-smoke-$([guid]::NewGuid())"
-$stagedMedia = Join-Path $state 'staged-media'
 $installed = Join-Path $state 'installed'
-$installedMedia = Join-Path $installed 'resources/media'
-$mediaVersionArgs = [ordered]@{
-    'ffmpeg.exe' = '-version'
-    'ffprobe.exe' = '-version'
-    'yt-dlp.exe' = '--version'
-    'deno.exe' = '--version'
-}
+
+$excludedTools = @('stonks-media-helper.exe', 'ffmpeg.exe', 'ffprobe.exe', 'yt-dlp.exe', 'deno.exe')
 $uninstaller = Join-Path $installed 'unins000.exe'
 $process = $null
 New-Item -ItemType Directory $state | Out-Null
 try {
-    & "$PSScriptRoot/prepare-media.ps1" -Destination $stagedMedia
-    & $iscc "/DBuildVersion=$version" "/DBinary=$binary" "/DNotices=$notices" "/DProjectLicense=$projectLicense" "/DMediaDir=$stagedMedia" "/DArtifactDir=$out" "$PSScriptRoot/windows.iss"
+    & $iscc "/DBuildVersion=$version" "/DBinary=$binary" "/DNotices=$notices" "/DProjectLicense=$projectLicense" "/DArtifactDir=$out" "$PSScriptRoot/windows.iss"
     Invoke-Installer $setup ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="{0}"' -f $installed)
     $installedBinary = Join-Path $installed 'stonks-app.exe'
     if ((Get-FileHash $installedBinary).Hash -ne (Get-FileHash $binary).Hash) { throw 'Installed binary differs from release build' }
     if ((Get-FileHash (Join-Path $installed 'THIRD_PARTY_NOTICES.md')).Hash -ne (Get-FileHash $notices).Hash) { throw 'Installed notices differ' }
-    foreach ($tool in $mediaVersionArgs.Keys) {
-        $file = Join-Path $installedMedia $tool
-        if ((Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath (Join-Path $stagedMedia $tool)).Hash) {
-            throw "Installed $tool differs from verified payload"
-        }
-        $versionCheck = Start-Process -FilePath $file -ArgumentList $mediaVersionArgs[$tool] `
-            -WorkingDirectory $state -NoNewWindow -PassThru
-        try {
-            if (-not $versionCheck.WaitForExit(30000)) { throw "$tool version check timed out" }
-            if ($versionCheck.ExitCode -ne 0) { throw "$tool version check exited with $($versionCheck.ExitCode)" }
-        } finally {
-            if (-not $versionCheck.HasExited) { Stop-Process -Id $versionCheck.Id -Force }
-            $versionCheck.Dispose()
-        }
-    }
+    $bundledTools = @(Get-ChildItem -LiteralPath $installed -File -Recurse | Where-Object { $_.Name -in $excludedTools })
+    if ($bundledTools.Count -ne 0) { throw 'Base package must not ship Shared Media tools' }
     $env:STONKS_ALLOW_MULTI_INSTANCE = '1'
     $savedAppData = $env:APPDATA
     $savedLocalAppData = $env:LOCALAPPDATA
@@ -117,8 +97,6 @@ try {
     }
     if (Test-Path $uninstaller) { Invoke-Installer $uninstaller '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' }
     if (Test-Path (Join-Path $installed 'stonks-app.exe')) { throw 'Uninstall left the application executable behind' }
-    foreach ($tool in $mediaVersionArgs.Keys) {
-        if (Test-Path -LiteralPath (Join-Path $installedMedia $tool)) { throw "Uninstall left $tool behind" }
-    }
+
     Remove-Item $state -Recurse -Force
 }

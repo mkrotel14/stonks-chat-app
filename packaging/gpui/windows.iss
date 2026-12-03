@@ -15,10 +15,14 @@ UninstallDisplayIcon={app}\stonks-app.exe
 Source: "{#ProjectLicense}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Binary}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Notices}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#MediaDir}\ffmpeg.exe"; DestDir: "{app}\resources\media"; Flags: ignoreversion
-Source: "{#MediaDir}\ffprobe.exe"; DestDir: "{app}\resources\media"; Flags: ignoreversion
-Source: "{#MediaDir}\yt-dlp.exe"; DestDir: "{app}\resources\media"; Flags: ignoreversion
-Source: "{#MediaDir}\deno.exe"; DestDir: "{app}\resources\media"; Flags: ignoreversion
+
+[InstallDelete]
+; Remove only the four files shipped by older GPUI installers. User-installed
+; modules live outside {app}, so an app update does not touch them.
+Type: files; Name: "{app}\resources\media\ffmpeg.exe"
+Type: files; Name: "{app}\resources\media\ffprobe.exe"
+Type: files; Name: "{app}\resources\media\yt-dlp.exe"
+Type: files; Name: "{app}\resources\media\deno.exe"
 
 [Icons]
 Name: "{userprograms}\Stonks Chat (GPUI)"; Filename: "{app}\stonks-app.exe"; WorkingDir: "{app}"

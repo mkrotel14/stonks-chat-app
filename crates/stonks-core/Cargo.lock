@@ -3447,6 +3447,7 @@ dependencies = [
  "livekit-protocol",
  "nnnoiseless",
  "reqwest",
+ "ring",
  "rodio",
  "semver",
  "serde",

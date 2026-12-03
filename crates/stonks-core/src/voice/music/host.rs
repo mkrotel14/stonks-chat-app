@@ -1,11 +1,19 @@
+mod video_decode;
+
 use super::{
     protocol::{queue_is_bounded, MusicPacket, MusicQueueItem, MusicSnapshot},
-    publisher::{MusicPcmCommand, MUSIC_FRAME_SAMPLES},
+    publisher::{
+        allows_video_playback, MusicPcmCommand, VideoPublication, MUSIC_FRAME_SAMPLES,
+        VIDEO_PUBLISH_DENIED,
+    },
     queue::{
         insert_batch, insert_item, item_owner, remove_owner_items, update_item_metadata,
         BatchInsert, BatchInsertError, QueueFull, QueueInsert,
     },
-    resolver::{resolve_media, tool_path},
+    resolver::{
+        media_helper::{executable, local_arg, process, Helper, PLAYBACK_UNAVAILABLE},
+        resolve_for_mode, ResolvedMedia,
+    },
     runtime::MusicRuntime,
     transport::publish_packet,
     *,
@@ -15,10 +23,13 @@ use std::{
     path::PathBuf,
     sync::atomic::Ordering,
 };
+use std::{io, path::Path, time::Duration};
 use tokio::io::AsyncReadExt;
 #[cfg(target_os = "linux")]
 use tokio::io::AsyncWriteExt;
+#[cfg(target_os = "linux")]
 use tokio::process::Command;
+use tokio::process::{Child, ChildStdout};
 
 const QUEUE_FULL_ERROR: &str = "The shared music queue is full (100 tracks).";
 
@@ -175,7 +186,7 @@ async fn broadcast_host_state(
 }
 
 #[cfg(target_os = "linux")]
-async fn open_local_output(device: &str) -> Option<tokio::process::Child> {
+fn open_local_output(device: &str, latency: &str) -> Option<Child> {
     let mut command = Command::new("pw-cat");
     command
         .args([
@@ -190,7 +201,7 @@ async fn open_local_output(device: &str) -> Option<tokio::process::Child> {
             "--format",
             "s16",
             "--latency",
-            "20ms",
+            latency,
         ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -203,6 +214,83 @@ async fn open_local_output(device: &str) -> Option<tokio::process::Child> {
         ]);
     }
     command.arg("-").spawn().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn local_pcm(pcm: &[i16], gain: f32) -> Vec<u8> {
+    pcm.iter()
+        .flat_map(|sample| {
+            ((*sample as f32 * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16).to_le_bytes()
+        })
+        .collect()
+}
+
+// A slow local PipeWire write must not stall the picture or remote listeners.
+// The worker owns the process: dropping it on a seek or stop also drops any
+// unsent audio and kills pw-cat, which may already have buffered old samples.
+#[cfg(target_os = "linux")]
+struct VideoLocalOutput {
+    sender: mpsc::Sender<Vec<u8>>,
+    worker: JoinSet<()>,
+    reported_full: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl VideoLocalOutput {
+    fn open(device: &str) -> Option<Self> {
+        let mut child = open_local_output(device, "50ms")?;
+        let mut stdin = child.stdin.take()?;
+        let (sender, mut incoming) = mpsc::channel::<Vec<u8>>(6);
+        let mut worker = JoinSet::new();
+        worker.spawn(async move {
+            while let Some(frame) = incoming.recv().await {
+                if stdin.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+            // Let pw-cat play the tail on a normal EOF.
+            drop(stdin);
+            let _ = child.wait().await;
+        });
+        Some(Self {
+            sender,
+            worker,
+            reported_full: false,
+        })
+    }
+
+    fn write(&mut self, pcm: &[i16], gain: f32) {
+        match self.sender.try_reserve() {
+            Ok(permit) => permit.send(local_pcm(pcm, gain)),
+            Err(mpsc::error::TrySendError::Full(_)) if !self.reported_full => {
+                self.reported_full = true;
+                crate::voice::diagnostics::record(format_args!("playback.video_local_output_full"));
+            }
+            Err(_) => {}
+        }
+    }
+
+    async fn finish(self) {
+        let Self {
+            sender, mut worker, ..
+        } = self;
+        drop(sender);
+        let _ = tokio::time::timeout(Duration::from_millis(250), worker.join_next()).await;
+    }
+}
+
+async fn finish_video_audio(pcm: &mpsc::Sender<MusicPcmCommand>) {
+    let (drained, done) = oneshot::channel();
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        if pcm
+            .send(MusicPcmCommand::FinishVideo(drained))
+            .await
+            .is_ok()
+        {
+            let _ = done.await;
+        }
+    })
+    .await;
 }
 
 pub(super) fn apply_batch_command(
@@ -233,39 +321,129 @@ pub(super) fn apply_add_command(
     }
 }
 
-fn decoder_command(
-    ffmpeg: &std::path::Path,
+async fn decoder_command(
+    helper: &Helper,
+    ffmpeg: &Path,
     input: &str,
     local_file: bool,
     elapsed_samples: u64,
-) -> Command {
-    let mut child = Command::new(ffmpeg);
-    #[cfg(target_os = "windows")]
-    child.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    child.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-re"]);
-    if elapsed_samples > 0 {
-        child.args(["-ss", &format!("{:.3}", elapsed_samples as f64 / 48_000.0)]);
-    }
-    // FFmpeg rejects HTTP protocol options when the input is a local file.
-    if !local_file {
-        child.args([
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "2",
-        ]);
-    }
-    child
-        .args([
-            "-i", input, "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1",
+) -> io::Result<tokio::process::Command> {
+    let args = helper
+        .plan(&[
+            "plan-music",
+            local_arg(local_file),
+            &elapsed_samples.to_string(),
+            input,
         ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    child
+        .await?;
+    let mut command = process(ffmpeg);
+    command.args(args);
+    Ok(command)
+}
+
+enum PlaybackDecoder {
+    Audio(Child, ChildStdout),
+    Video(video_decode::Decoder),
+}
+
+enum Decoded {
+    Pcm(usize),
+    Video(u64, video_decode::Frame),
+    End {
+        failed: bool,
+        video_error: Option<String>,
+    },
+}
+
+impl PlaybackDecoder {
+    async fn spawn(
+        helper: &Helper,
+        ffmpeg: &Path,
+        media: ResolvedMedia,
+        local_file: bool,
+        elapsed_samples: u64,
+        video_timeline: Option<video_decode::Timeline>,
+    ) -> io::Result<Self> {
+        if let Some(timeline) = video_timeline {
+            return video_decode::Decoder::spawn(
+                helper,
+                ffmpeg,
+                &media,
+                local_file,
+                elapsed_samples,
+                &timeline,
+            )
+            .await
+            .map(Self::Video);
+        }
+        let mut child = decoder_command(
+            helper,
+            ffmpeg,
+            &media.stream_url,
+            local_file,
+            elapsed_samples,
+        )
+        .await?
+        .spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("FFmpeg output pipe is missing"))?;
+        Ok(Self::Audio(child, stdout))
+    }
+
+    async fn read(&mut self, bytes: &mut [u8]) -> Decoded {
+        match self {
+            Self::Audio(child, stdout) => match stdout.read(bytes).await {
+                Ok(n @ 1..) => Decoded::Pcm(n),
+                read => Decoded::End {
+                    failed: read.is_err()
+                        || child.wait().await.map_or(true, |status| !status.success()),
+                    video_error: None,
+                },
+            },
+            Self::Video(decoder) => match decoder.next().await {
+                Ok(Some((position, frame))) => Decoded::Video(position, frame),
+                result => Decoded::End {
+                    failed: result.is_err(),
+                    video_error: result.err().map(|error| error.to_string()),
+                },
+            },
+        }
+    }
+}
+
+fn may_play_video(room: &Room) -> bool {
+    allows_video_playback(room.local_participant().permission().as_ref())
+}
+
+async fn video_grant_lost(room: &Room, interval: &mut tokio::time::Interval) {
+    loop {
+        interval.tick().await;
+        if !may_play_video(room) {
+            return;
+        }
+    }
+}
+
+async fn start_video<T>(
+    startup: impl std::future::Future<Output = Result<T, String>>,
+    commands: &mut mpsc::UnboundedReceiver<MusicCommand>,
+    deferred: &mut VecDeque<MusicCommand>,
+) -> Option<Result<T, String>> {
+    tokio::pin!(startup);
+    loop {
+        tokio::select! {
+            biased;
+            command = commands.recv() => {
+                let command = command.unwrap_or(MusicCommand::Stop);
+                let interrupt = matches!(&command, MusicCommand::Stop | MusicCommand::Supersede | MusicCommand::Skip);
+                deferred.push_back(command);
+                if interrupt { return None; }
+            }
+            result = &mut startup => return Some(result),
+        }
+    }
 }
 
 struct HostWorker {
@@ -279,6 +457,7 @@ struct HostWorker {
     revision: u64,
     first_item: MusicQueueItem,
     remaining_queue: Vec<MusicQueueItem>,
+    helper: Helper,
     ffmpeg: PathBuf,
     output_device: String,
 }
@@ -295,6 +474,7 @@ async fn run_host(worker: HostWorker) {
         mut revision,
         first_item,
         remaining_queue,
+        helper,
         ffmpeg,
         output_device,
     } = worker;
@@ -307,6 +487,7 @@ async fn run_host(worker: HostWorker) {
             locked.output_volume,
         )
     };
+    let mode = first_item.mode;
     let mut queue = VecDeque::from([first_item]);
     queue.extend(remaining_queue);
     let mut stopped = false;
@@ -316,7 +497,9 @@ async fn run_host(worker: HostWorker) {
     // Recreating it at each queue boundary makes PipeWire renegotiate the
     // route, which is the audible pause between otherwise continuous tracks.
     #[cfg(target_os = "linux")]
-    let mut local_output = open_local_output(&output_device).await;
+    let mut local_output = (mode == MediaMode::Music)
+        .then(|| open_local_output(&output_device, "20ms"))
+        .flatten();
     #[cfg(target_os = "windows")]
     let mut local_output = tokio::task::spawn_blocking(move || {
         let device = crate::voice::devices::select(&output_device, false)?;
@@ -396,6 +579,7 @@ async fn run_host(worker: HostWorker) {
         if owner_id != host_id {
             revision = revision.saturating_add(1);
             let state = MusicSnapshot {
+                mode: current_item.mode,
                 session_id: session_id.clone(),
                 revision,
                 coordinator_id: Some(coordinator_id.clone()),
@@ -455,7 +639,10 @@ async fn run_host(worker: HostWorker) {
         };
         current_item.playback_source = requested.clone();
         current_item.local_file = local_file;
+        let mode = current_item.mode;
+        let is_video = mode == MediaMode::Video;
         let loading = MusicSnapshot {
+            mode,
             active: true,
             current_item_id: Some(current_item.id.clone()),
             title: current_item.title.clone(),
@@ -486,33 +673,40 @@ async fn run_host(worker: HostWorker) {
             }
             locked.prepared_media.remove(&current_item.id)
         };
-        let mut media = match match prepared {
-            Some(media) => Ok(media),
-            None => resolve_media(&requested, local_file).await,
-        } {
-            Ok(media) => media,
-            Err(error) => {
-                final_error = error.clone();
-                broadcast_host_state(
-                    &room,
-                    &runtime,
-                    generation,
-                    (&session_id, &coordinator_id),
-                    &mut revision,
-                    MusicSnapshot {
-                        active: !queue.is_empty(),
-                        error,
-                        queue: queue.iter().cloned().collect(),
-                        ..Default::default()
-                    },
-                )
-                .await;
-                continue;
+        let startup = async {
+            if is_video && !may_play_video(&room) {
+                return Err(VIDEO_PUBLISH_DENIED.into());
             }
+            let media = match prepared {
+                Some(media) => media,
+                None => resolve_for_mode(&requested, local_file, mode).await?,
+            };
+            let (publication, video_timeline) = if is_video {
+                let timeline = video_decode::Timeline::prepare(&helper, &media, local_file).await?;
+                let publication = VideoPublication::publish(
+                    &room,
+                    &current_item.id,
+                    video_decode::WIDTH,
+                    video_decode::HEIGHT,
+                    video_decode::FPS,
+                )
+                .await?;
+                (Some(publication), Some(timeline))
+            } else {
+                (None, None)
+            };
+            Ok((media, publication, video_timeline))
         };
-        // URL resolution can take several seconds. Apply anything that arrived
-        // meanwhile before this client is allowed to publish audio.
-        while let Ok(command) = commands.try_recv() {
+        let mut deferred = VecDeque::new();
+        let started = if is_video {
+            start_video(startup, &mut commands, &mut deferred).await
+        } else {
+            Some(startup.await)
+        };
+        let mut paused = false;
+        let mut skipped = false;
+        // Keep queue edits in order even when stop or skip interrupted startup.
+        while let Some(command) = deferred.pop_front().or_else(|| commands.try_recv().ok()) {
             match command {
                 MusicCommand::Add { item, result } => {
                     apply_add_command(&mut queue, Some(&current_item.id), item, result);
@@ -553,17 +747,48 @@ async fn run_host(worker: HostWorker) {
                 MusicCommand::Seek { result, .. } => {
                     let _ = result.send(Err(()));
                 }
+                MusicCommand::Pause if is_video => paused = true,
+                MusicCommand::Resume if is_video => paused = false,
+                MusicCommand::Skip if is_video => skipped = true,
                 MusicCommand::Pause | MusicCommand::Resume | MusicCommand::Skip => {}
             }
         }
         if stopped || superseded {
             break;
         }
+        let Some(started) = started.filter(|_| !skipped) else {
+            runtime.lock().await.discard_item(&current_item.id);
+            continue;
+        };
+        let (mut media, mut publication, video_timeline) = match started {
+            Ok(playback) => playback,
+            Err(error) => {
+                runtime.lock().await.discard_item(&current_item.id);
+                final_error = error.clone();
+                broadcast_host_state(
+                    &room,
+                    &runtime,
+                    generation,
+                    (&session_id, &coordinator_id),
+                    &mut revision,
+                    MusicSnapshot {
+                        mode,
+                        active: !queue.is_empty(),
+                        error,
+                        queue: queue.iter().cloned().collect(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                continue;
+            }
+        };
         let mut elapsed_samples = 0_u64;
         let mut retries = 0_u8;
-        let mut paused = false;
         let mut base = MusicSnapshot {
+            mode,
             active: true,
+            loading: is_video,
             current_item_id: Some(current_item.id.clone()),
             title: media.title.clone(),
             artist: media.artist.clone(),
@@ -575,16 +800,24 @@ async fn run_host(worker: HostWorker) {
             queue: queue.iter().cloned().collect(),
             ..Default::default()
         };
+        let mut initial = base.clone();
+        initial.paused = paused;
         broadcast_host_state(
             &room,
             &runtime,
             generation,
             (&session_id, &coordinator_id),
             &mut revision,
-            base.clone(),
+            initial,
         )
         .await;
-        let mut produced_audio = false;
+        let mut produced_media = false;
+        let mut ended_normally = false;
+        let mut grant_interval = tokio::time::interval(Duration::from_millis(200));
+        let mut preview_jobs = JoinSet::new();
+        let mut preview: Option<(Vec<u8>, u8)> = None;
+        let mut preview_tick = tokio::time::interval(Duration::from_millis(40));
+        preview_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut processed_seeks = ProcessedSeeks::default();
         let mut pending_seek_result: Option<(
             MusicSeekRequest,
@@ -592,8 +825,43 @@ async fn run_host(worker: HostWorker) {
         )> = None;
         'track: loop {
             if paused {
-                match commands.recv().await {
+                let command = tokio::select! {
+                    biased;
+                    _ = video_grant_lost(&room, &mut grant_interval), if is_video => {
+                        final_error = VIDEO_PUBLISH_DENIED.into();
+                        break 'track;
+                    }
+                    command = commands.recv() => command,
+                    result = preview_jobs.join_next(), if !preview_jobs.is_empty() => {
+                        if let Some(Ok(Some(pixels))) = result {
+                            // Give the room time to reattach its sinks on unmute.
+                            // This is one still image; audio stays paused.
+                            preview = Some((pixels, 6));
+                            preview_tick.reset_immediately();
+                        }
+                        continue;
+                    }
+                    _ = preview_tick.tick(), if preview.is_some() => {
+                        if !may_play_video(&room) {
+                            final_error = VIDEO_PUBLISH_DENIED.into();
+                            break 'track;
+                        }
+                        if let Some((pixels, mut remaining)) = preview.take() {
+                            if let Some(track) = &mut publication {
+                                track.frame(&pixels);
+                            }
+                            remaining -= 1;
+                            if remaining > 0 {
+                                preview = Some((pixels, remaining));
+                            }
+                        }
+                        continue;
+                    }
+                };
+                match command {
                     Some(MusicCommand::Resume) => {
+                        preview_jobs.shutdown().await;
+                        preview = None;
                         paused = false;
                         let mut state = base.clone();
                         state.elapsed_seconds = elapsed_samples / 48_000;
@@ -731,13 +999,20 @@ async fn run_host(worker: HostWorker) {
                         elapsed_samples = target_seconds.saturating_mul(48_000);
                         retries = 0;
                         base.playback_epoch = base.playback_epoch.saturating_add(1);
+                        // Clear the pre-seek picture immediately. A new still is
+                        // best effort, and never republishes audio or other views.
+                        if let Some(track) = &mut publication {
+                            track.hide_stale_frame();
+                            preview_jobs.shutdown().await;
+                            preview = None;
+                        }
                         let _ = pcm_sender.send(MusicPcmCommand::Flush).await;
                         #[cfg(target_os = "linux")]
-                        {
+                        if !is_video {
                             if let Some(mut output) = local_output.take() {
                                 let _ = output.kill().await;
                             }
-                            local_output = open_local_output(&output_device).await;
+                            local_output = open_local_output(&output_device, "20ms");
                         }
                         let mut state = base.clone();
                         state.paused = true;
@@ -753,6 +1028,18 @@ async fn run_host(worker: HostWorker) {
                         .await;
                         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                         if published {
+                            if let Some(timeline) = video_timeline {
+                                let helper = helper.clone();
+                                let ffmpeg = ffmpeg.clone();
+                                let media = media.clone();
+                                let position = elapsed_samples;
+                                preview_jobs.spawn(async move {
+                                    video_decode::Decoder::preview(
+                                        &helper, &ffmpeg, &media, local_file, position, &timeline,
+                                    )
+                                    .await
+                                });
+                            }
                             let outcome = MusicSeekOutcome {
                                 revision,
                                 playback_epoch: base.playback_epoch,
@@ -778,37 +1065,19 @@ async fn run_host(worker: HostWorker) {
                 continue;
             }
 
-            let mut child =
-                decoder_command(&ffmpeg, &media.stream_url, local_file, elapsed_samples);
-            let Ok(mut child) = child.spawn() else {
-                if let Some((_, result)) = pending_seek_result.take() {
-                    let _ = result.send(Err(()));
-                }
-                final_error = "Could not start FFmpeg. Install it or use a Stonks build that bundles media tools.".into();
-                broadcast_host_state(
-                    &room,
-                    &runtime,
-                    generation,
-                    (&session_id, &coordinator_id),
-                    &mut revision,
-                    MusicSnapshot {
-                        active: !queue.is_empty(),
-                        host_id: Some(host_id.clone()),
-                        error: final_error.clone(),
-                        queue: queue.iter().cloned().collect(),
-                        ..Default::default()
-                    },
-                )
-                .await;
-                break 'track;
-            };
-            let Some(mut stdout) = child.stdout.take() else {
-                let _ = child.kill().await;
-                if let Some((_, result)) = pending_seek_result.take() {
-                    let _ = result.send(Err(()));
-                }
-                break 'track;
-            };
+            let decoder_start = elapsed_samples;
+            // Planning is local IPC, but still interruptible by playback commands.
+            let mut decoder_startup = Box::pin(PlaybackDecoder::spawn(
+                &helper,
+                &ffmpeg,
+                media.clone(),
+                local_file,
+                decoder_start,
+                video_timeline,
+            ));
+            let mut decoder: Option<PlaybackDecoder> = None;
+            #[cfg(target_os = "linux")]
+            let mut video_output = None;
             let mut last_state_second = elapsed_samples / 48_000;
             let mut retrying = false;
             let mut seek_restart = false;
@@ -816,6 +1085,11 @@ async fn run_host(worker: HostWorker) {
             let mut filled = 0;
             loop {
                 tokio::select! {
+                    biased;
+                    _ = video_grant_lost(&room, &mut grant_interval), if is_video => {
+                        final_error = VIDEO_PUBLISH_DENIED.into();
+                        break 'track;
+                    }
                     command = commands.recv() => {
                         // Queue changes only affect state; they must not restart
                         // playback or tear down the local output. In particular,
@@ -895,11 +1169,13 @@ async fn run_host(worker: HostWorker) {
                                 base.playback_epoch = base.playback_epoch.saturating_add(1);
                                 let _ = pcm_sender.send(MusicPcmCommand::Flush).await;
                                 #[cfg(target_os = "linux")]
-                                {
+                                if is_video {
+                                    drop(video_output.take());
+                                } else {
                                     if let Some(mut output) = local_output.take() {
                                         let _ = output.kill().await;
                                     }
-                                    local_output = open_local_output(&output_device).await;
+                                    local_output = open_local_output(&output_device, "20ms");
                                 }
                                 let mut state = base.clone();
                                 state.seeking = true;
@@ -921,6 +1197,11 @@ async fn run_host(worker: HostWorker) {
                             }
                             Some(MusicCommand::Pause) => {
                                 paused = true;
+                                if is_video {
+                                    #[cfg(target_os = "linux")]
+                                    drop(video_output.take());
+                                    let _ = pcm_sender.send(MusicPcmCommand::Flush).await;
+                                }
                                 let mut state = base.clone(); state.paused = true; state.elapsed_seconds = elapsed_samples / 48_000;
                                 broadcast_host_state(&room, &runtime, generation, (&session_id, &coordinator_id), &mut revision, state).await;
                                 stop_decoder = true;
@@ -931,38 +1212,106 @@ async fn run_host(worker: HostWorker) {
                             Some(MusicCommand::Supersede) => { superseded = true; stop_decoder = true; }
                         }
                         if stop_decoder {
-                            let _ = child.kill().await;
+                            if is_video && !paused && !seek_restart {
+                                #[cfg(target_os = "linux")]
+                                drop(video_output.take());
+                                let _ = pcm_sender.send(MusicPcmCommand::Flush).await;
+                            }
                             break;
                         }
                     }
-                    read = stdout.read(&mut bytes[filled..]) => {
-                        if let Ok(n @ 1..) = read {
-                            filled += n;
-                            if filled < bytes.len() { continue; }
-                            filled = 0;
-                        } else {
+                    started = &mut decoder_startup, if decoder.is_none() => {
+                        let Ok(started) = started else {
                             if let Some((_, result)) = pending_seek_result.take() {
                                 let _ = result.send(Err(()));
                             }
-                            let failed = child.wait().await.map_or(true, |status| !status.success());
+                            final_error = "Could not start playback with the installed Stonks media tools.".into();
+                            broadcast_host_state(
+                                &room,
+                                &runtime,
+                                generation,
+                                (&session_id, &coordinator_id),
+                                &mut revision,
+                                MusicSnapshot {
+                                    mode,
+                                    active: !queue.is_empty(),
+                                    host_id: Some(host_id.clone()),
+                                    error: final_error.clone(),
+                                    queue: queue.iter().cloned().collect(),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                            break 'track;
+                        };
+                        decoder = Some(started);
+                        #[cfg(target_os = "linux")]
+                        if is_video {
+                            video_output = VideoLocalOutput::open(&output_device);
+                        }
+                    }
+                    decoded = async { decoder.as_mut().unwrap().read(&mut bytes[filled..]).await }, if decoder.is_some() => {
+                        let (pcm_len, ready) = match decoded {
+                            Decoded::Pcm(n) => {
+                                filled += n;
+                                if filled < bytes.len() { continue; }
+                                filled = 0;
+                                (bytes.len(), true)
+                            }
+                            Decoded::Video(position, frame) => {
+                                if !may_play_video(&room) {
+                                    final_error = VIDEO_PUBLISH_DENIED.into();
+                                    break 'track;
+                                }
+                                elapsed_samples = elapsed_samples.max(decoder_start.saturating_add(position));
+                                match frame {
+                                    video_decode::Frame::Video(pixels) => {
+                                        if let Some(track) = &mut publication {
+                                            track.frame(&pixels);
+                                        }
+                                        (0, true)
+                                    }
+                                    video_decode::Frame::Audio(pcm, len) => {
+                                        bytes = pcm;
+                                        (len, false)
+                                    }
+                                }
+                            }
+                            Decoded::End { failed, video_error } => {
+                            if let Some((_, result)) = pending_seek_result.take() {
+                                let _ = result.send(Err(()));
+                            }
                             let elapsed_seconds = elapsed_samples / 48_000;
                             let ended_early = media.duration_seconds
                                 .is_some_and(|duration| elapsed_seconds.saturating_add(3) < duration);
-                            if (failed || ended_early) && retries < 3 {
+                            ended_normally = !failed && !ended_early;
+                            if !is_video && (failed || ended_early) && retries < 3 {
                                 retries += 1;
-                                match resolve_media(&requested, local_file).await {
+                                match resolve_for_mode(&requested, local_file, mode).await {
                                     Ok(refreshed) => {
                                         media.stream_url = refreshed.stream_url;
+                                        media.separate_audio_url = refreshed.separate_audio_url;
                                         retrying = true;
                                     }
                                     Err(error) => final_error = error,
                                 }
                             }
+                            if is_video && !retrying && (failed || ended_early || !produced_media) && final_error.is_empty() {
+                                final_error = video_error.unwrap_or_else(|| {
+                                    if produced_media { "The video stream ended before playback was complete." }
+                                    else { "The video stream ended without producing any frames." }.into()
+                                });
+                            }
                             break;
+                            }
+                        };
+                        if ready {
+                            produced_media = true;
+                            final_error.clear();
                         }
-                        produced_audio = true;
-                        final_error.clear();
-                        if let Some((request, result)) = pending_seek_result.take() {
+                        let was_loading = ready && std::mem::take(&mut base.loading);
+                        if ready && (was_loading || pending_seek_result.is_some()) {
+                            let seek = pending_seek_result.take();
                             let mut state = base.clone();
                             state.elapsed_seconds = last_state_second;
                             let published = broadcast_host_state(
@@ -974,30 +1323,37 @@ async fn run_host(worker: HostWorker) {
                                 state,
                             )
                             .await;
-                            if published {
-                                let outcome = MusicSeekOutcome {
-                                    revision,
-                                    playback_epoch: base.playback_epoch,
-                                    elapsed_seconds: last_state_second,
-                                };
-                                processed_seeks.record(&request, outcome);
-                                let _ = result.send(Ok(outcome));
-                            } else {
-                                let _ = result.send(Err(()));
+                            if let Some((request, result)) = seek {
+                                if published {
+                                    let outcome = MusicSeekOutcome {
+                                        revision,
+                                        playback_epoch: base.playback_epoch,
+                                        elapsed_seconds: last_state_second,
+                                    };
+                                    processed_seeks.record(&request, outcome);
+                                    let _ = result.send(Ok(outcome));
+                                } else {
+                                    let _ = result.send(Err(()));
+                                }
                             }
                         }
-                        let pcm = bytes.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect::<Vec<_>>();
-                        if pcm_sender.send(MusicPcmCommand::Samples(pcm.clone())).await.is_err() { let _ = child.kill().await; break; }
-                        elapsed_samples = elapsed_samples.saturating_add(pcm.len() as u64);
+                        if pcm_len > 0 {
+                        let pcm = bytes[..pcm_len].as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect::<Vec<_>>();
+                        let command = if is_video { MusicPcmCommand::VideoSamples(pcm.clone()) } else { MusicPcmCommand::Samples(pcm.clone()) };
+                        if pcm_sender.send(command).await.is_err() { break; }
+                        if !is_video {
+                            elapsed_samples = elapsed_samples.saturating_add(pcm.len() as u64);
+                        }
                         let gain = if voice.as_ref().is_some_and(|voice| { let state = voice.borrow(); state.deafened || state.phase != VoicePhase::Connected }) {
                             0.0
                         } else {
                             f32::from(local_gain.load(Ordering::Relaxed)) * f32::from(output_volume) / 10_000.0
                         };
                         #[cfg(target_os = "linux")]
-                        if let Some(stdin) = local_output.as_mut().and_then(|output| output.stdin.as_mut()) {
-                            let local = pcm.iter().flat_map(|sample| ((*sample as f32 * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16).to_le_bytes()).collect::<Vec<_>>();
-                            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), stdin.write_all(&local)).await;
+                        if let Some(output) = &mut video_output {
+                            output.write(&pcm, gain);
+                        } else if let Some(stdin) = local_output.as_mut().and_then(|output| output.stdin.as_mut()) {
+                            let _ = tokio::time::timeout(Duration::from_millis(100), stdin.write_all(&local_pcm(&pcm, gain))).await;
                         }
 
                         #[cfg(target_os = "windows")]
@@ -1011,6 +1367,7 @@ async fn run_host(worker: HostWorker) {
                                 ));
                             }
                         }
+                        }
                         let current = elapsed_samples / 48_000;
                         if current != last_state_second {
                             last_state_second = current;
@@ -1021,6 +1378,19 @@ async fn run_host(worker: HostWorker) {
                 if paused || stopped || superseded {
                     break;
                 }
+            }
+            drop(decoder_startup);
+            drop(decoder);
+            if is_video && ended_normally {
+                let drain = finish_video_audio(&pcm_sender);
+                #[cfg(target_os = "linux")]
+                if let Some(output) = video_output.take() {
+                    tokio::join!(drain, output.finish());
+                } else {
+                    drain.await;
+                }
+                #[cfg(not(target_os = "linux"))]
+                drain.await;
             }
             #[cfg(target_os = "windows")]
             if paused || seek_restart || retrying || stopped || superseded {
@@ -1046,6 +1416,16 @@ async fn run_host(worker: HostWorker) {
         if let Some((_, result)) = pending_seek_result.take() {
             let _ = result.send(Err(()));
         }
+        if let Some(track) = publication {
+            if !ended_normally {
+                let _ = pcm_sender.send(MusicPcmCommand::Flush).await;
+                #[cfg(target_os = "windows")]
+                if let Some((sink, player)) = &mut local_output {
+                    *player = rodio::Player::connect_new(sink.mixer());
+                }
+            }
+            track.close().await;
+        }
         {
             let mut locked = runtime.lock().await;
             if locked.generation != generation {
@@ -1057,12 +1437,13 @@ async fn run_host(worker: HostWorker) {
         if stopped || superseded {
             break;
         }
-        if !produced_audio && final_error.is_empty() {
+        if !produced_media && final_error.is_empty() {
             final_error = "That track could not be played; skipped to the next song.".into();
         }
     }
     if !superseded {
         let mut finished = MusicSnapshot {
+            mode,
             active: false,
             error: String::new(),
             ..Default::default()
@@ -1124,6 +1505,8 @@ pub(super) async fn start_local_host(
     if validate_snapshot {
         super::ensure_publisher(&room, &runtime).await?;
     }
+    let ffmpeg = executable("ffmpeg").map_err(|_| PLAYBACK_UNAVAILABLE)?;
+    let helper = Helper::connect().await.map_err(|_| PLAYBACK_UNAVAILABLE)?;
     let mut locked = runtime.lock().await;
     let local_id = room.local_participant().identity().to_string();
     if locked.commands.is_some()
@@ -1153,7 +1536,6 @@ pub(super) async fn start_local_host(
     locked.commands = Some(sender);
     locked.generation = locked.generation.saturating_add(1);
     let generation = locked.generation;
-    let ffmpeg = tool_path("ffmpeg");
     let task_runtime = runtime.clone();
     let task = tokio::spawn(run_host(HostWorker {
         room,
@@ -1166,6 +1548,7 @@ pub(super) async fn start_local_host(
         revision,
         first_item: item,
         remaining_queue: queue,
+        helper,
         ffmpeg,
         output_device,
     }));
@@ -1181,7 +1564,24 @@ mod tests {
     use std::io::Write;
 
     #[tokio::test]
-    #[ignore = "requires installed FFmpeg; decodes a generated local fixture only"]
+    async fn video_startup_is_interruptible_without_losing_queue_commands() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut deferred = VecDeque::new();
+        tx.send(MusicCommand::Remove("queued".into())).unwrap();
+        tx.send(MusicCommand::Skip).unwrap();
+        assert!(start_video(
+            std::future::pending::<Result<(), String>>(),
+            &mut rx,
+            &mut deferred
+        )
+        .await
+        .is_none());
+        assert!(matches!(deferred.pop_front(), Some(MusicCommand::Remove(id)) if id == "queued"));
+        assert!(matches!(deferred.pop_front(), Some(MusicCommand::Skip)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the installed media helper and FFmpeg; decodes a generated local fixture only"]
     async fn local_wav_decodes_to_native_music_pcm() {
         let mut wav = tempfile::NamedTempFile::new().unwrap();
         let sample_count = 4_800_u32;
@@ -1196,9 +1596,14 @@ mod tests {
         for _ in 0..sample_count {
             wav.write_all(&1234_i16.to_le_bytes()).unwrap();
         }
+        let ffmpeg = executable("ffmpeg").unwrap();
+        let helper = Helper::connect().await.unwrap();
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            decoder_command(&tool_path("ffmpeg"), wav.path().to_str().unwrap(), true, 0).output(),
+            decoder_command(&helper, &ffmpeg, wav.path().to_str().unwrap(), true, 0)
+                .await
+                .unwrap()
+                .output(),
         )
         .await
         .unwrap()

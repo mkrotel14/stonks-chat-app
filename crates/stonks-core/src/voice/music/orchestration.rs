@@ -2,16 +2,20 @@ use super::{
     host::{
         participant_is_present, start_local_host, HostAssignment, MusicCommand, MusicSeekRequest,
     },
-    protocol::{
-        session_priority, MusicPacket, MusicQueueItem, MusicSnapshot, MAX_MUSIC_PACKET_BYTES,
-    },
-    queue::{item_owner, BatchInsert, BatchInsertError, QueueFull, QueueInsert},
+    protocol::{session_order, MusicPacket, MusicQueueItem, MusicSnapshot, MAX_MUSIC_PACKET_BYTES},
+    queue::{item_owner, AddRejection, BatchInsert, BatchInsertError, ModeConflict},
     runtime::MusicRuntime,
     transport::publish_packet,
     *,
 };
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::{
+    sync::{watch, Mutex},
+    time::{self, Instant},
+};
+
+const ADMISSION_ROUND: Duration = Duration::from_millis(600);
+const ADMISSION_SYNC_ERROR: &str = "Could not synchronize the shared queue. Try again.";
 
 pub(in crate::voice) async fn receive_packet(
     room: &Arc<Room>,
@@ -41,9 +45,10 @@ pub(in crate::voice) async fn receive_packet(
                 return;
             }
             let mut locked = runtime.lock().await;
+            if locked.is_stale_closed_session(&state) {
+                return;
+            }
             let current = locked.snapshot.clone();
-            let same_session =
-                !state.session_id.is_empty() && state.session_id == current.session_id;
             let reconnect_successor = locked
                 .reconnect_host
                 .as_ref()
@@ -52,19 +57,22 @@ pub(in crate::voice) async fn receive_packet(
                 .host_id
                 .as_deref()
                 .is_some_and(|host| participant_is_present(room, host));
-            let incoming_wins_conflict = state.active
-                && current.active
-                && !same_session
-                && (session_priority(&state), &state.session_id)
-                    < (session_priority(&current), &current.session_id);
+            let incoming_wins_conflict = wins_session_conflict(&current, &state);
             if !accepts_state(
                 &current,
                 &state,
                 packet_sender,
                 current_host_present && !locked.provisional_host,
-                incoming_wins_conflict,
             ) && !reconnect_successor
             {
+                let advertise_winner = current.host_id.as_deref() == Some(&local_id)
+                    && wins_session_conflict(&state, &current);
+                drop(locked);
+                if advertise_winner {
+                    // A late starter may have missed sync, and a paused host may
+                    // not otherwise emit another state for it to converge on.
+                    advertise_local_state(room, runtime).await;
+                }
                 return;
             }
             let losing_items = if incoming_wins_conflict {
@@ -107,6 +115,10 @@ pub(in crate::voice) async fn receive_packet(
             }
 
             for item in losing_items {
+                if item.mode != state.mode {
+                    runtime.lock().await.discard_item(&item.id);
+                    continue;
+                }
                 let already_present = state.current_item_id.as_deref() == Some(&item.id)
                     || state.queue.iter().any(|queued| queued.id == item.id);
                 if !already_present {
@@ -125,17 +137,26 @@ pub(in crate::voice) async fn receive_packet(
             if item_owner(&item) != participant_id.as_deref() {
                 return;
             }
-            let commands = {
+            let (commands, conflicting_mode) = {
                 let locked = runtime.lock().await;
-                if locked.snapshot.session_id != session_id
+                if !locked.snapshot.active
+                    || locked.snapshot.session_id != session_id
                     || locked.snapshot.host_id.as_deref() != Some(&local_id)
                 {
                     return;
                 }
-                locked.commands.clone()
+                (
+                    locked.commands.clone(),
+                    locked
+                        .check_mode(item.mode)
+                        .err()
+                        .map(|conflict| conflict.0),
+                )
             };
             let (result, accepted) = tokio::sync::oneshot::channel();
-            let insertion = if commands.is_some_and(|commands| {
+            let accepted = if conflicting_mode.is_some() {
+                Some(false)
+            } else if commands.is_some_and(|commands| {
                 commands
                     .send(MusicCommand::Add {
                         item: item.clone(),
@@ -143,17 +164,18 @@ pub(in crate::voice) async fn receive_packet(
                     })
                     .is_ok()
             }) {
-                accepted.await.ok()
+                accepted.await.ok().map(|insertion| insertion.is_ok())
             } else {
                 None
             };
-            if let Some(insertion) = insertion {
+            if let Some(accepted) = accepted {
                 let _ = publish_packet(
                     room,
                     &MusicPacket::AddResult {
                         session_id,
                         item_id: item.id,
-                        accepted: insertion.is_ok(),
+                        accepted,
+                        conflicting_mode,
                     },
                 )
                 .await;
@@ -163,6 +185,7 @@ pub(in crate::voice) async fn receive_packet(
             session_id,
             item_id,
             accepted,
+            conflicting_mode,
         } => {
             let mut locked = runtime.lock().await;
             if locked.snapshot.session_id != session_id
@@ -172,9 +195,11 @@ pub(in crate::voice) async fn receive_packet(
             }
             if let Some(result) = locked.pending_additions.remove(&item_id) {
                 let _ = result.send(if accepted {
-                    Ok(QueueInsert::Added)
+                    Ok(())
+                } else if let Some(mode) = conflicting_mode {
+                    Err(AddRejection::ModeConflict(ModeConflict(mode)))
                 } else {
-                    Err(QueueFull)
+                    Err(AddRejection::Full)
                 });
             }
         }
@@ -190,17 +215,29 @@ pub(in crate::voice) async fn receive_packet(
             {
                 return;
             }
-            let commands = {
+            let Some(first) = items.first() else {
+                return;
+            };
+            let (commands, conflicting_mode) = {
                 let locked = runtime.lock().await;
-                if locked.snapshot.session_id != session_id
+                if !locked.snapshot.active
+                    || locked.snapshot.session_id != session_id
                     || locked.snapshot.host_id.as_deref() != Some(&local_id)
                 {
                     return;
                 }
-                locked.commands.clone()
+                (
+                    locked.commands.clone(),
+                    locked
+                        .check_mode(first.mode)
+                        .err()
+                        .map(|conflict| conflict.0),
+                )
             };
             let (result, accepted) = tokio::sync::oneshot::channel();
-            let insertion = if commands.is_some_and(|commands| {
+            let insertion = if let Some(mode) = conflicting_mode {
+                Some(Err(BatchInsertError::ModeConflict(mode)))
+            } else if commands.is_some_and(|commands| {
                 commands
                     .send(MusicCommand::AddBatch {
                         observed_revision,
@@ -221,6 +258,10 @@ pub(in crate::voice) async fn receive_packet(
                         request_id,
                         accepted: insertion.is_ok(),
                         stale: insertion == Err(BatchInsertError::Stale),
+                        conflicting_mode: match insertion {
+                            Err(BatchInsertError::ModeConflict(mode)) => Some(mode),
+                            _ => None,
+                        },
                     },
                 )
                 .await;
@@ -231,6 +272,7 @@ pub(in crate::voice) async fn receive_packet(
             request_id,
             accepted,
             stale,
+            conflicting_mode,
         } => {
             let mut locked = runtime.lock().await;
             if locked.snapshot.session_id != session_id
@@ -243,6 +285,8 @@ pub(in crate::voice) async fn receive_packet(
                     Ok(BatchInsert::Added)
                 } else if stale {
                     Err(BatchInsertError::Stale)
+                } else if let Some(mode) = conflicting_mode {
+                    Err(BatchInsertError::ModeConflict(mode))
                 } else {
                     Err(BatchInsertError::Full)
                 };
@@ -446,6 +490,7 @@ pub(super) async fn advertise_local_state(room: &Room, runtime: &Mutex<MusicRunt
     let state = {
         let locked = runtime.lock().await;
         if locked.reconnect_host.is_some()
+            || locked.snapshot.revision == 0
             || locked.snapshot.host_id.as_deref()
                 != Some(&room.local_participant().identity().to_string())
         {
@@ -458,6 +503,53 @@ pub(super) async fn advertise_local_state(room: &Room, runtime: &Mutex<MusicRunt
 
 pub(in crate::voice) async fn request_sync(room: &Room) {
     let _ = publish_packet(room, &MusicPacket::SyncRequest).await;
+}
+
+pub(super) async fn sync_before_start(
+    room: &Room,
+    runtime: &Mutex<MusicRuntime>,
+) -> Result<(), String> {
+    if room.remote_participants().is_empty() {
+        return Ok(());
+    }
+    let states = runtime.lock().await.updates.subscribe();
+    wait_for_startup_sync(states, ADMISSION_ROUND, || {
+        publish_packet(room, &MusicPacket::SyncRequest)
+    })
+    .await
+}
+
+async fn wait_for_startup_sync<F, Fut>(
+    mut states: watch::Receiver<MusicSnapshot>,
+    round: Duration,
+    mut sync: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    // Idle peers (including older clients) don't send a negative reply. Allow
+    // a bounded reply window while the event loop continues to verify State.
+    let probes = async {
+        let mut sent = false;
+        for _ in 0..2 {
+            let deadline = Instant::now() + round;
+            sent |= time::timeout(round / 2, sync())
+                .await
+                .is_ok_and(|result| result.is_ok());
+            time::sleep_until(deadline).await;
+        }
+        if sent {
+            Ok(())
+        } else {
+            Err(ADMISSION_SYNC_ERROR.into())
+        }
+    };
+    tokio::select! {
+        biased;
+        result = states.wait_for(|state| state.active) => result.map(drop).map_err(|_| ADMISSION_SYNC_ERROR.into()),
+        result = probes => result,
+    }
 }
 
 pub(in crate::voice) async fn participant_disconnected(
@@ -564,6 +656,7 @@ fn failed_assignment(previous: &MusicSnapshot, error: String) -> MusicSnapshot {
 
 fn reconnect_successor(before: &MusicSnapshot, state: &MusicSnapshot, sender: &str) -> bool {
     before.active
+        && (!state.active || before.mode == state.mode)
         && state.session_id == before.session_id
         && before.host_id.as_deref() != Some(sender)
         && state.revision > before.revision
@@ -573,6 +666,7 @@ fn reconnect_successor(before: &MusicSnapshot, state: &MusicSnapshot, sender: &s
 fn departed_state(previous: &MusicSnapshot) -> MusicSnapshot {
     // Keep the revision fence; an in-flight snapshot must not revive the departed host.
     MusicSnapshot {
+        mode: previous.mode,
         session_id: previous.session_id.clone(),
         revision: previous.revision,
         host_id: previous.host_id.clone(),
@@ -580,17 +674,24 @@ fn departed_state(previous: &MusicSnapshot) -> MusicSnapshot {
     }
 }
 
+fn wins_session_conflict(current: &MusicSnapshot, incoming: &MusicSnapshot) -> bool {
+    current.active
+        && incoming.active
+        && current.session_id != incoming.session_id
+        && session_order(incoming) < session_order(current)
+}
+
 fn accepts_state(
     current: &MusicSnapshot,
     state: &MusicSnapshot,
     sender: &str,
     current_host_present: bool,
-    incoming_wins_conflict: bool,
 ) -> bool {
     let same_session = !state.session_id.is_empty() && state.session_id == current.session_id;
     if same_session {
         let same_host = current.host_id.as_deref() == Some(sender);
         state.revision > current.revision
+            && (!current.active || !state.active || current.mode == state.mode)
             && if same_host {
                 current.active
             } else {
@@ -599,7 +700,7 @@ fn accepts_state(
     } else if !current.active {
         state.active
     } else {
-        incoming_wins_conflict
+        wins_session_conflict(current, state)
     }
 }
 
@@ -610,6 +711,8 @@ fn accepts_handoff(
     sender: &str,
 ) -> bool {
     state.host_id.as_deref() == item_owner(item)
+        && current.mode == state.mode
+        && state.mode == item.mode
         && state.current_item_id.as_deref() == Some(&item.id)
         && state.active
         && current.session_id == state.session_id
@@ -651,6 +754,7 @@ fn departure_successor(
     let next = queue.next()?.clone();
     let owner = item_owner(&next)?.to_owned();
     let state = MusicSnapshot {
+        mode: next.mode,
         session_id: previous.session_id.clone(),
         revision: previous.revision.saturating_add(1),
         coordinator_id: previous.coordinator_id.clone(),
@@ -706,7 +810,168 @@ mod tests {
     }
 
     fn track(owner: &str, source: &str) -> MusicQueueItem {
-        queue_item(source.into(), owner.into(), source.starts_with('/'))
+        queue_item(
+            source.into(),
+            owner.into(),
+            source.starts_with('/'),
+            MediaMode::Music,
+        )
+    }
+
+    fn startup(owner: &str, stamp: u128, mode: MediaMode) -> MusicSnapshot {
+        MusicSnapshot {
+            mode,
+            host_id: Some(owner.into()),
+            coordinator_id: Some(owner.into()),
+            session_id: format!("{owner}:{stamp}"),
+            revision: 1,
+            loading: true,
+            ..playing(Vec::new())
+        }
+    }
+
+    #[test]
+    fn late_joiner_cannot_out_rank_an_established_queue_by_identity() {
+        for (running, requested) in [
+            (MediaMode::Music, MediaMode::Video),
+            (MediaMode::Video, MediaMode::Music),
+            (MediaMode::Music, MediaMode::Music),
+        ] {
+            let mut established = startup("zoe", 9, running);
+            established.paused = true;
+            established.loading = false;
+            let contender = startup("alice", 10, requested);
+            assert!(!accepts_state(&established, &contender, "alice", true));
+            // This is also the late joiner's view if the reply missed its sync window.
+            assert!(accepts_state(&contender, &established, "zoe", true));
+        }
+    }
+
+    #[test]
+    fn simultaneous_starts_converge_in_any_packet_order_across_modes() {
+        let a = startup("alice", 10, MediaMode::Music);
+        let b = startup("bob", 10, MediaMode::Video);
+        let c = startup("carol", 10, MediaMode::Music);
+        for order in [
+            [&a, &b, &c],
+            [&a, &c, &b],
+            [&b, &a, &c],
+            [&b, &c, &a],
+            [&c, &a, &b],
+            [&c, &b, &a],
+        ] {
+            let mut observed = MusicSnapshot::default();
+            for incoming in order {
+                if accepts_state(
+                    &observed,
+                    incoming,
+                    incoming.host_id.as_deref().unwrap(),
+                    true,
+                ) {
+                    observed = incoming.clone();
+                }
+            }
+            assert_eq!(observed.session_id, a.session_id);
+        }
+        let handed_off = MusicSnapshot {
+            host_id: Some("zoe".into()),
+            revision: 99,
+            ..a.clone()
+        };
+        assert!(wins_session_conflict(&b, &handed_off));
+        assert!(!wins_session_conflict(&handed_off, &b));
+    }
+
+    #[test]
+    fn older_stopped_session_keeps_its_fence_after_a_new_start() {
+        let old = startup("zoe", 9, MediaMode::Music);
+        let new = startup("alice", 10, MediaMode::Video);
+        let mut runtime = MusicRuntime::default();
+        runtime.set_snapshot(old.clone());
+        runtime.set_snapshot(MusicSnapshot {
+            active: false,
+            revision: 2,
+            ..old.clone()
+        });
+        runtime.set_snapshot(new.clone());
+        assert!(wins_session_conflict(&new, &old));
+        assert!(runtime.is_stale_closed_session(&old));
+        let successor = MusicSnapshot {
+            host_id: Some("bob".into()),
+            revision: 3,
+            ..old
+        };
+        assert!(!runtime.is_stale_closed_session(&successor));
+    }
+
+    #[test]
+    fn opaque_legacy_sessions_remain_eligible_and_keep_their_tie_break() {
+        let legacy = playing(Vec::new());
+        let other_legacy = MusicSnapshot {
+            session_id: "bob:opaque".into(),
+            coordinator_id: None,
+            host_id: Some("bob".into()),
+            ..legacy.clone()
+        };
+        let contender = startup("a", 1, MediaMode::Video);
+        assert!(accepts_state(
+            &MusicSnapshot::default(),
+            &legacy,
+            "alice",
+            true
+        ));
+        assert!(accepts_state(&contender, &legacy, "alice", true));
+        assert!(!accepts_state(&legacy, &contender, "a", true));
+        assert!(accepts_state(&other_legacy, &legacy, "alice", true));
+        assert!(!accepts_state(&legacy, &other_legacy, "bob", true));
+    }
+
+    #[tokio::test]
+    async fn startup_sync_retries_and_admits_the_verified_snapshot_before_starting() {
+        let (states, rx) = watch::channel(MusicSnapshot::default());
+        let mut sends = 0;
+        wait_for_startup_sync(rx, Duration::from_millis(30), || {
+            sends += 1;
+            if sends == 2 {
+                states.send_replace(startup("zoe", 9, MediaMode::Video));
+            }
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(sends, 2);
+        let runtime = MusicRuntime {
+            snapshot: states.borrow().clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            runtime.check_mode(MediaMode::Music),
+            Err(ModeConflict(MediaMode::Video))
+        );
+        assert_eq!(runtime.check_mode(MediaMode::Video), Ok(()));
+        wait_for_startup_sync(states.subscribe(), Duration::from_millis(30), || {
+            sends += 1;
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(sends, 2, "a known active host needs no startup probe");
+    }
+
+    #[tokio::test]
+    async fn startup_sync_is_bounded_in_idle_rooms_and_requires_a_successful_send() {
+        let (_states, rx) = watch::channel(MusicSnapshot::default());
+        let mut sends = 0;
+        wait_for_startup_sync(rx.clone(), Duration::from_millis(20), || {
+            sends += 1;
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(sends, 2);
+        let failed =
+            wait_for_startup_sync(rx, Duration::from_millis(20), std::future::pending).await;
+        assert_eq!(failed.unwrap_err(), ADMISSION_SYNC_ERROR);
     }
 
     #[test]
@@ -750,6 +1015,28 @@ mod tests {
     }
 
     #[test]
+    fn video_handoff_preserves_mode_and_cannot_change_it_mid_session() {
+        let video = MusicQueueItem {
+            mode: MediaMode::Video,
+            ..track("bob", "https://example.com/video")
+        };
+        let previous = MusicSnapshot {
+            mode: MediaMode::Video,
+            ..playing(vec![video])
+        };
+        let (state, item) = departure_successor(&previous, "alice", |_| true).unwrap();
+        assert_eq!(state.mode, MediaMode::Video);
+        assert!(accepts_handoff(&previous, &state, &item, "alice"));
+        let wrong_state = MusicSnapshot {
+            mode: MediaMode::Music,
+            ..state
+        };
+        assert!(!accepts_handoff(&previous, &wrong_state, &item, "alice"));
+        assert!(!accepts_state(&previous, &wrong_state, "bob", false));
+        assert!(!reconnect_successor(&previous, &wrong_state, "bob"));
+    }
+
+    #[test]
     fn public_current_track_is_removed_even_though_it_is_transferable() {
         let bob = track("bob", "/home/bob/private.wav");
         let previous = MusicSnapshot {
@@ -774,12 +1061,12 @@ mod tests {
         let stopped = departed_state(&empty);
         assert!(!stopped.active && !stopped.loading);
         assert!(stopped.current_item_id.is_none());
-        assert!(!accepts_state(&stopped, &empty, "alice", true, false));
+        assert!(!accepts_state(&stopped, &empty, "alice", true));
         let fresh = MusicSnapshot {
             session_id: "alice:new".into(),
             ..empty
         };
-        assert!(accepts_state(&stopped, &fresh, "alice", true, false));
+        assert!(accepts_state(&stopped, &fresh, "alice", true));
     }
 
     #[test]
@@ -817,13 +1104,13 @@ mod tests {
         let stopped = failed_assignment(&loading, "Could not publish".into());
         assert!(loading.loading);
         assert!(!stopped.loading && !stopped.active);
-        assert!(accepts_state(&loading, &stopped, "bob", true, false));
-        assert!(!accepts_state(&stopped, &loading, "bob", true, false));
+        assert!(accepts_state(&loading, &stopped, "bob", true));
+        assert!(!accepts_state(&stopped, &loading, "bob", true));
         let fresh = MusicSnapshot {
             session_id: "bob:new".into(),
             ..loading
         };
-        assert!(accepts_state(&stopped, &fresh, "bob", true, false));
+        assert!(accepts_state(&stopped, &fresh, "bob", true));
     }
 
     #[test]
@@ -843,7 +1130,7 @@ mod tests {
             revision: surviving.revision + 10,
             ..before.clone()
         };
-        assert!(!accepts_state(&stale_local, &surviving, "bob", true, false));
+        assert!(!accepts_state(&stale_local, &surviving, "bob", true));
         assert!(reconnect_successor(&before, &surviving, "bob"));
         assert!(!reconnect_successor(&before, &before, "bob"));
         let mut runtime = MusicRuntime::default();
@@ -872,15 +1159,14 @@ mod tests {
             &state,
             "bob",
             true,
-            false
         ));
-        assert!(accepts_state(&previous, &state, "bob", false, false));
+        assert!(accepts_state(&previous, &state, "bob", false));
         assert_eq!(item_owner(&state.queue[0]), Some("carol"));
         let stopped = MusicSnapshot {
             active: false,
             revision: state.revision + 1,
             ..state.clone()
         };
-        assert!(!accepts_state(&stopped, &state, "bob", true, false));
+        assert!(!accepts_state(&stopped, &state, "bob", true));
     }
 }

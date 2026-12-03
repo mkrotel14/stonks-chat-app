@@ -10,7 +10,7 @@ pub mod diagnostics;
 mod listening;
 pub mod music;
 pub use listening::VoiceListeningGains;
-pub use music::{MusicQueueItem, MusicSnapshot};
+pub use music::{MediaMode, MusicQueueItem, MusicSnapshot};
 mod presence;
 mod room;
 pub use presence::VoicePresence;
@@ -190,6 +190,7 @@ pub struct VoiceSession {
     listening_gains: VoiceListeningGains,
     music: mpsc::Sender<music::Command>,
     music_state: watch::Receiver<MusicSnapshot>,
+    playback_frames: watch::Receiver<Option<Arc<VideoFrame>>>,
     commands: mpsc::Sender<Command>,
     state: watch::Receiver<VoiceSnapshot>,
     presence: Option<mpsc::Receiver<VoicePresence>>,
@@ -290,6 +291,7 @@ impl VoiceSession {
         let camera_room = camera::CameraRoom::new(camera_inbox, camera_state_tx, camera_frames_tx);
         let (music, music_inbox) = mpsc::channel(4);
         let (music_updates, music_state) = watch::channel(MusicSnapshot::default());
+        let (playback_frames_tx, playback_frames) = watch::channel(None);
         let worker = tokio::spawn(room::run(
             policy,
             context,
@@ -304,11 +306,13 @@ impl VoiceSession {
             listening_gains.clone(),
             music_inbox,
             music_updates,
+            playback_frames_tx,
         ));
         ready.await.map_err(|_| VoiceError::Disconnected)??;
         Ok(Self {
             music,
             music_state,
+            playback_frames,
             listening_gains,
             commands,
             state,
@@ -329,7 +333,14 @@ impl VoiceSession {
     /// Submit a URL, playlist, or absolute local audio path to the shared queue.
     /// Use the snapshot stream for resolution and playback results.
     pub async fn request_music(&self, url: impl Into<String>) -> Result<(), String> {
-        self.music_operation(music::Operation::Append(url.into()))
+        self.music_operation(music::Operation::Append(MediaMode::Music, url.into()))
+            .await
+    }
+
+    /// Submit a URL, playlist, or absolute local video path to the shared queue.
+    /// Use the same snapshot stream and playback controls as music.
+    pub async fn request_video(&self, url: impl Into<String>) -> Result<(), String> {
+        self.music_operation(music::Operation::Append(MediaMode::Video, url.into()))
             .await
     }
 
@@ -361,6 +372,12 @@ impl VoiceSession {
 
     pub fn subscribe_music(&self) -> watch::Receiver<MusicSnapshot> {
         self.music_state.clone()
+    }
+
+    /// Latest frame of the shared video, including when this device is its host.
+    /// The room subscribes automatically. `None` means no current frame.
+    pub fn subscribe_playback_frames(&self) -> watch::Receiver<Option<Arc<VideoFrame>>> {
+        self.playback_frames.clone()
     }
 
     /// Local listening gain only, clamped to 0–100. Does not change published PCM.

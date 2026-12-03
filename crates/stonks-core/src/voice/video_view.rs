@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use super::music::{MediaMode, MusicSnapshot};
+
 use futures_util::StreamExt;
 use livekit::{
     prelude::*,
@@ -11,7 +13,7 @@ use livekit::{
 };
 use tokio::{sync::watch, task::JoinHandle};
 
-/// Latest decoded remote video frame. Pixels are tightly packed RGBA8, top row first.
+/// Latest decoded video frame. Pixels are tightly packed RGBA8, top row first.
 #[derive(Debug, Clone)]
 pub struct VideoFrame {
     pub participant_id: String,
@@ -23,6 +25,28 @@ pub struct VideoFrame {
 }
 
 pub(super) type FrameSender = watch::Sender<Option<Arc<VideoFrame>>>;
+
+const PLAYBACK_PREFIX: &str = "stonks-playback-video/";
+
+pub(super) fn playback_track_name(item: &str) -> String {
+    format!("{PLAYBACK_PREFIX}{item}")
+}
+
+fn playback_item(source: TrackSource, name: &str) -> Option<&str> {
+    (source == TrackSource::Screenshare)
+        .then(|| {
+            name.strip_prefix(PLAYBACK_PREFIX)
+                .filter(|id| !id.is_empty())
+        })
+        .flatten()
+}
+
+fn playback_target(state: &MusicSnapshot) -> Option<(&str, &str)> {
+    if !state.active || state.mode != MediaMode::Video {
+        return None;
+    }
+    Some((state.host_id.as_deref()?, state.current_item_id.as_deref()?))
+}
 
 fn preferred_video<K: Ord>(publications: impl Iterator<Item = (bool, K)>) -> Option<(bool, K)> {
     // Prefer a live publication, but keep a subscription through a mute when
@@ -40,6 +64,9 @@ pub(super) struct Viewing {
     pub target: Option<String>,
     state: FrameSender,
     source: TrackSource,
+    playback: bool,
+    pub(super) module_installed: bool,
+    item: Option<String>,
     task: Option<(TrackSid, JoinHandle<()>)>,
 }
 
@@ -49,8 +76,29 @@ impl Viewing {
             target: None,
             state,
             source,
+            playback: false,
+            module_installed: false,
+            item: None,
             task: None,
         }
+    }
+
+    pub fn playback(state: FrameSender) -> Self {
+        let mut viewer = Self::new(state, TrackSource::Screenshare);
+        viewer.playback = true;
+        viewer
+    }
+
+    pub async fn reconcile_playback(
+        &mut self,
+        room: &Room,
+        connected: bool,
+        state: &MusicSnapshot,
+    ) {
+        let target = playback_target(state);
+        self.target = target.map(|(host, _)| host.to_owned());
+        self.item = target.map(|(_, item)| item.to_owned());
+        self.reconcile(room, connected).await;
     }
 
     pub async fn reconcile(&mut self, room: &Room, connected: bool) {
@@ -63,18 +111,31 @@ impl Viewing {
         connected: bool,
         published: Option<&TrackSid>,
     ) {
+        let connected = connected && (!self.playback || self.module_installed);
         let mut next = None;
+        let local = room.local_participant();
+        let can_subscribe = !self.playback || local.permission().is_some_and(|p| p.can_subscribe);
         for participant in room.remote_participants().into_values() {
             let id = participant.identity().to_string();
             let publications = participant.track_publications();
             let videos = publications
                 .values()
-                .filter(|p| p.source() == self.source && p.kind() == TrackKind::Video);
-            let selected = if connected && self.target.as_deref() == Some(id.as_str()) {
-                preferred_video(videos.clone().map(|p| (p.is_muted(), p.sid())))
-            } else {
-                None
-            };
+                .filter(|p| p.source() == self.source && p.kind() == TrackKind::Video)
+                .filter(|p| playback_item(p.source(), &p.name()).is_some() == self.playback);
+            let selected =
+                if connected && can_subscribe && self.target.as_deref() == Some(id.as_str()) {
+                    preferred_video(
+                        videos
+                            .clone()
+                            .filter(|p| {
+                                !self.playback
+                                    || playback_item(p.source(), &p.name()) == self.item.as_deref()
+                            })
+                            .map(|p| (p.is_muted(), p.sid())),
+                    )
+                } else {
+                    None
+                };
             for p in videos {
                 let sid = p.sid();
                 let wanted = selected
@@ -92,10 +153,30 @@ impl Viewing {
                 }
                 if wanted && !p.is_muted() {
                     if let Some(RemoteTrack::Video(track)) = track {
-                        next = Some((id.clone(), sid, track));
+                        next = Some((id.clone(), sid, track.rtc_track()));
                     }
                 }
             }
+        }
+        let local_id = local.identity().to_string();
+        if self.playback && connected && self.target.as_deref() == Some(local_id.as_str()) {
+            // LiveKit never subscribes a participant to its own publications.
+            // A local sink on the same RTC track provides preview without a second decoder.
+            next = local
+                .track_publications()
+                .into_values()
+                .filter(|p| p.kind() == TrackKind::Video && !p.is_muted())
+                .filter(|p| {
+                    playback_item(p.source(), &p.name())
+                        .is_some_and(|item| Some(item) == self.item.as_deref())
+                })
+                .filter_map(|p| match p.track()? {
+                    LocalTrack::Video(track) => {
+                        Some((local_id.clone(), p.sid(), track.rtc_track()))
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.1.cmp(&b.1));
         }
         if let Some((sid, job)) = &self.task {
             if !job.is_finished()
@@ -114,7 +195,7 @@ impl Viewing {
             let state = self.state.clone();
             // Attach the sink during reconciliation, not when the decoder task
             // eventually gets polled. A quiet screen may produce few frames.
-            let mut stream = NativeVideoStream::new(track.rtc_track());
+            let mut stream = NativeVideoStream::new(track);
             self.task = Some((
                 sid,
                 tokio::spawn(async move {
@@ -189,7 +270,36 @@ impl Drop for Viewing {
 
 #[cfg(test)]
 mod tests {
-    use super::{preferred_video, subscription_update};
+    use super::*;
+
+    #[test]
+    fn playback_is_distinct_from_camera_and_screen_and_follows_current_item() {
+        let name = playback_track_name("next");
+        assert_eq!(playback_item(TrackSource::Screenshare, &name), Some("next"));
+        assert_eq!(playback_item(TrackSource::Camera, &name), None);
+        assert_eq!(playback_item(TrackSource::Screenshare, "screen"), None);
+        assert_eq!(
+            playback_item(TrackSource::Screenshare, &playback_track_name("")),
+            None
+        );
+
+        let mut state = MusicSnapshot {
+            mode: MediaMode::Video,
+            active: true,
+            host_id: Some("host".into()),
+            current_item_id: Some("next".into()),
+            ..Default::default()
+        };
+        assert_eq!(playback_target(&state), Some(("host", "next")));
+        state.mode = MediaMode::Music;
+        assert_eq!(playback_target(&state), None);
+        state.mode = MediaMode::Video;
+        state.active = false;
+        assert_eq!(playback_target(&state), None);
+        state.active = true;
+        state.current_item_id = None;
+        assert_eq!(playback_target(&state), None);
+    }
 
     #[test]
     fn muted_publication_does_not_hide_a_live_sibling() {
