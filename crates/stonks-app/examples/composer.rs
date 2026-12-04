@@ -28,15 +28,15 @@ use stonks_ui::{
 };
 #[path = "../src/features/conversation/composer/mod.rs"]
 mod composer;
-#[path = "../src/shared/mod.rs"]
-mod shared;
 #[path = "../src/runtime.rs"]
 mod runtime;
 #[path = "../src/session/mod.rs"]
 pub mod session;
+#[path = "../src/shared/mod.rs"]
+mod shared;
 use composer::Composer;
-use shared::images::Images;
 use session::Session;
+use shared::images::Images;
 const CHANNEL: &str = "01M00000000000000000000001";
 const SERVER: &str = "01M00000000000000000000002";
 struct MockSession(ServerSelection);
@@ -150,8 +150,10 @@ impl Preview {
             session
         });
         let images = cx.new(|cx| Images::new(policy.clone(), &session, cx));
+        let attachment_route = composer::core_attachment_route(policy.clone());
         let composer = cx.new(|cx| Composer::new(policy, window, cx));
         composer.update(cx, |composer, cx| {
+            composer.set_attachment_route(attachment_route, cx);
             composer.set_channel(CHANNEL.into(), "General", window, cx);
             composer.set_emoji_context(session.clone(), images, cx);
         });

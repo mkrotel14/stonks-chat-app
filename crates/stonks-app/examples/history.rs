@@ -9,6 +9,10 @@ use std::{
 use stonks_core::messages::{models::TimelineMessage, normalize::normalize_message};
 use stonks_ui::{fonts, Theme};
 
+#[allow(
+    dead_code,
+    reason = "The rendering fixture exercises only part of paging"
+)]
 #[path = "../src/features/conversation/timeline/history/paging.rs"]
 mod paging;
 
