@@ -11,6 +11,7 @@ use stonks_core::{
 use stonks_ui::components::MenuEntry;
 #[derive(Clone)]
 pub(super) enum MenuAction {
+    AccountPresence(&'static str),
     ChannelSettings(String),
     ChannelDanger(String, ChannelDanger),
     Invite(String),
@@ -35,6 +36,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         match action {
+            MenuAction::AccountPresence(presence) => self.set_account_presence(presence, cx),
             MenuAction::ChannelSettings(channel) => {
                 self.open_channel_settings(channel, None, window, cx)
             }

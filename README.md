@@ -14,6 +14,12 @@ See [GitHub Releases](https://github.com/mkrotel14/stonks-chat-app/releases) for
 - Share a camera or screen and open remote video in a separate resizable viewer. Linux screen capture uses the Wayland portal and PipeWire; available capture and audio options depend on the platform and installed runtime dependencies.
 - Use the wide desktop layout or the compact layout with Messages, Servers, and You tabs. Configure profile, privacy, voice devices, appearance, language, keybindings, and desktop preferences.
 
+## Desktop presence
+
+In 4.2.1, right-click your avatar at the bottom of the server rail to choose **Online**, **Busy**, **Away**, or **Appear Offline**. Left-click still opens account settings. A manual choice applies to your account without changing your custom status text.
+
+On servers that support live presence, the desktop reports Away after five minutes without input in its main window and clears it when you return. This does not override a manual status. A phone badge appears when the server reports a user as online on mobile. Older servers still support manual status, but may not show automatic Away or mobile badges.
+
 ## Optional desktop modules
 
 Starting with Stonks Chat 4.2.0, open **Settings → Desktop → Modules** on Linux or Windows (x86-64) to install or remove these modules:

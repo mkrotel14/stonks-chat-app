@@ -60,12 +60,41 @@ pub struct ClientUser {
     pub status: Option<ClientStatus>,
     #[serde(default)]
     pub online: bool,
+    #[serde(default, alias = "mobile_online", deserialize_with = "presence_flag")]
+    pub mobile_online: bool,
+    #[serde(default, alias = "auto_away", deserialize_with = "presence_flag")]
+    pub auto_away: bool,
     #[serde(default)]
     pub privileged: bool,
     #[serde(default)]
     pub relationship: Option<String>,
     #[serde(default)]
     pub bot: Option<Value>,
+}
+
+fn presence_flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Option::<bool>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
+impl ClientUser {
+    fn manual_presence(&self) -> Option<&str> {
+        self.status
+            .as_ref()
+            .and_then(|status| status.presence.as_deref())
+    }
+
+    pub fn is_automatically_away(&self) -> bool {
+        self.online && self.auto_away && matches!(self.manual_presence(), None | Some("Online"))
+    }
+
+    /// Temporary gateway inactivity never overrides a manual status.
+    pub fn displayed_presence(&self) -> Option<&str> {
+        if self.is_automatically_away() {
+            Some("Idle")
+        } else {
+            self.manual_presence()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

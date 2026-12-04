@@ -5,7 +5,7 @@ use std::{
 };
 
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub struct ConnectionManager {
     state: Mutex<ConnectionState>,
@@ -18,6 +18,7 @@ struct ConnectionState {
     owner_id: Option<String>,
     runtime: Option<ConnectionRuntime>,
     ready: Option<Value>,
+    idle: Option<watch::Sender<bool>>,
 }
 
 struct ConnectionRuntime {
@@ -514,10 +515,34 @@ impl ConnectionManager {
         state.active = true;
         state.owner_id = owner_id;
         state.ready = None;
+        state.idle = Some(watch::channel(false).0);
         if let Some(previous) = state.runtime.take() {
             previous.task.abort();
         }
         Ok(state.generation)
+    }
+
+    /// Report inactivity for this connection, not a change to the account profile.
+    pub fn set_idle(&self, idle: bool) {
+        if let Ok(state) = self.state.lock() {
+            if let Some(sender) = &state.idle {
+                sender.send_if_modified(|previous| {
+                    if *previous == idle {
+                        return false;
+                    }
+                    *previous = idle;
+                    true
+                });
+            }
+        }
+    }
+
+    pub(crate) fn subscribe_idle(&self, generation: u64) -> Option<watch::Receiver<bool>> {
+        let state = self.state.lock().ok()?;
+        if state.generation != generation {
+            return None;
+        }
+        state.idle.as_ref().map(watch::Sender::subscribe)
     }
 
     pub(crate) fn install(
@@ -550,6 +575,7 @@ impl ConnectionManager {
         state.active = false;
         state.owner_id = None;
         state.ready = None;
+        state.idle = None;
         if let Some(runtime) = state.runtime.take() {
             runtime.task.abort();
         }
@@ -563,6 +589,7 @@ impl ConnectionManager {
                 state.owner_id = None;
                 state.ready = None;
                 state.runtime = None;
+                state.idle = None;
             }
         }
     }

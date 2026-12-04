@@ -4,6 +4,27 @@ use serde_json::{json, Value};
 
 use super::state::ConnectionManager;
 
+#[test]
+fn idle_updates_coalesce_and_do_not_leak_to_another_session() {
+    let manager = ConnectionManager::default();
+    let first = manager.begin(None).unwrap();
+    let mut receiver = manager.subscribe_idle(first).unwrap();
+    assert!(!*receiver.borrow());
+    manager.set_idle(true);
+    manager.set_idle(false);
+    manager.set_idle(true);
+    assert!(receiver.has_changed().unwrap());
+    assert!(*receiver.borrow_and_update());
+    manager.set_idle(true);
+    assert!(!receiver.has_changed().unwrap());
+    assert!(*manager.subscribe_idle(first).unwrap().borrow());
+
+    let second = manager.begin(None).unwrap();
+    assert!(manager.subscribe_idle(first).is_none());
+    assert!(receiver.has_changed().is_err());
+    assert!(!*manager.subscribe_idle(second).unwrap().borrow());
+}
+
 const KICK_MEMBERS: u64 = 1 << 6;
 const VIEW_CHANNEL: u64 = 1 << 20;
 

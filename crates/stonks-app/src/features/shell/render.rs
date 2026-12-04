@@ -460,6 +460,7 @@ impl Render for ShellView {
             .bg(theme.sidebar)
             .text_color(theme.text)
             .font_family(fonts::FAMILY)
+            .child(self.account_pointer_activity(cx))
             .when(!focused && !self.rail_hidden(), |root| {
                 root.children(rail.take())
             })

@@ -601,7 +601,17 @@ impl Session {
                                 .into_iter()
                                 .filter(|member| member.id.server == server_id),
                         );
-                        for user in roster.users {
+                        for mut user in roster.users {
+                            // Member-list HTTP responses omit live device and idle metadata.
+                            let previous = if snapshot.current_user.id == user.id {
+                                Some(&snapshot.current_user)
+                            } else {
+                                snapshot.users.iter().find(|known| known.id == user.id)
+                            };
+                            if let Some(previous) = previous {
+                                user.auto_away = previous.auto_away;
+                                user.mobile_online = previous.mobile_online;
+                            }
                             if snapshot.current_user.id == user.id {
                                 snapshot.current_user = user.clone();
                             }

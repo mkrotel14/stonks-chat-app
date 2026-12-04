@@ -16,7 +16,7 @@ pub use checkbox::Checkbox;
 pub use chrome::{draggable_chrome, window_controls, window_controls_with_close};
 pub use close_button::UiCloseButton;
 pub use feedback::{Feedback, FeedbackTone};
-pub use media::{avatar, image_attachment, presence_avatar};
+pub use media::{avatar, image_attachment, presence_avatar_with_device};
 pub use select::{UiSelect, UiSelectEvent, UiSelectOption, UiSelectState};
 pub use settings::{input_field, settings_field, settings_row, settings_section, SettingsInput};
 pub use switch::Switch;

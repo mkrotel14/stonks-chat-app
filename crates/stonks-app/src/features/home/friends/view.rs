@@ -7,8 +7,8 @@ use gpui_kit::*;
 use stonks_core::{connection::AppSnapshot, media};
 use stonks_ui::{
     components::{
-        input_field, presence_avatar, BotBadge, Button, ButtonVariant, Feedback, FeedbackTone,
-        SettingsInput, UiDialog,
+        input_field, presence_avatar_with_device, BotBadge, Button, ButtonVariant, Feedback,
+        FeedbackTone, SettingsInput, UiDialog,
     },
     icons::Icon,
     theme::Theme,
@@ -210,16 +210,14 @@ impl Friends {
         let image = self
             .images
             .update(cx, |images, cx| images.get(url.as_deref(), 80, cx));
-        let presence = user
-            .status
-            .as_ref()
-            .and_then(|status| status.presence.as_deref());
+        let presence = user.displayed_presence();
         let state = relationship_kind(user.relationship.as_deref());
         let detail = match state {
             RelationshipKind::Friend if focused => user
                 .status
                 .as_ref()
-                .and_then(|status| status.text.as_deref().or(status.presence.as_deref()))
+                .and_then(|status| status.text.as_deref())
+                .or(presence)
                 .unwrap_or(if user.online { "Online" } else { "Offline" })
                 .to_owned(),
             RelationshipKind::Friend => presence_label(user.online, presence).into(),
@@ -245,11 +243,12 @@ impl Friends {
             Button::new("friend-profile", theme.clone())
                 .variant(ButtonVariant::MemberRow)
                 .accessibility_label(format!("Open {}'s profile", name(user)))
-                .leading(div().flex_shrink_0().child(presence_avatar(
+                .leading(div().flex_shrink_0().child(presence_avatar_with_device(
                     theme,
                     name(user),
                     user.online,
                     presence,
+                    user.mobile_online,
                     image,
                 )))
                 .trailing(

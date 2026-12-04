@@ -20,6 +20,7 @@ use crate::shared::images::Images;
 use std::sync::Arc;
 use stonks_core::http::HttpPolicy;
 
+mod account_presence;
 mod compact;
 mod conversation;
 #[path = "../../desktop_notifications.rs"]
@@ -60,6 +61,9 @@ pub struct ShellView {
     context_menu: Entity<stonks_ui::components::UiContextMenu>,
     menu_actions: std::collections::HashMap<String, interactions::MenuAction>,
     _context_sub: Subscription,
+    account_presence: account_presence::AccountPresence,
+    _account_keystrokes: Subscription,
+    _account_window_activation: Subscription,
     channel_settings: Option<Entity<super::channel_settings::ChannelSettings>>,
     channel_sub: Option<Subscription>,
     member_actions: Entity<people::member_actions::MemberActions>,

@@ -7,6 +7,7 @@ pub struct MemberEntry {
     pub id: String,
     pub name: String,
     pub online: bool,
+    pub mobile_online: bool,
     pub bot: bool,
     pub presence: Option<String>,
     pub avatar_url: Option<String>,
@@ -140,11 +141,9 @@ pub fn groups(
             name,
             avatar_url,
             online: user.online,
+            mobile_online: user.mobile_online,
             bot: user.bot.is_some(),
-            presence: user
-                .status
-                .as_ref()
-                .and_then(|status| status.presence.clone()),
+            presence: user.displayed_presence().map(str::to_owned),
             colour,
         });
     }

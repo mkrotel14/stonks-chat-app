@@ -89,15 +89,17 @@ pub fn avatar(theme: &Theme, name: &str, size: f32, image: Option<Arc<RenderImag
     root
 }
 
-pub fn presence_avatar(
+pub fn presence_avatar_with_device(
     theme: &Theme,
     name: &str,
     online: bool,
     presence: Option<&str>,
+    mobile_online: bool,
     image: Option<Arc<RenderImage>>,
 ) -> Div {
     let presence = presence.unwrap_or_default().to_ascii_lowercase();
-    let color = if !online || matches!(presence.as_str(), "offline" | "invisible") {
+    let visible_online = online && !matches!(presence.as_str(), "offline" | "invisible");
+    let color = if !visible_online {
         theme.text_muted
     } else {
         match presence.as_str() {
@@ -107,22 +109,32 @@ pub fn presence_avatar(
             _ => theme.success,
         }
     };
+    let badge = div()
+        .absolute()
+        .right(px(-2.))
+        .bottom(px(-2.))
+        .rounded(px(theme.radius_pill));
+    let badge = if mobile_online && visible_online {
+        badge
+            .size(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.surface)
+            .child(crate::icons::Icon::SessionMobile.render(color, 14.))
+    } else {
+        badge
+            .size(px(theme.space4))
+            .border_3()
+            .border_color(theme.surface)
+            .bg(color)
+    };
     div()
         .relative()
         .flex_shrink_0()
         .size(px(40.))
         .child(avatar(theme, name, 40., image))
-        .child(
-            div()
-                .absolute()
-                .right(px(-2.))
-                .bottom(px(-2.))
-                .size(px(theme.space4))
-                .rounded(px(theme.radius_pill))
-                .border_3()
-                .border_color(theme.surface)
-                .bg(color),
-        )
+        .child(badge)
 }
 
 /// Reserve the same bounds before and after loading. The caller determines

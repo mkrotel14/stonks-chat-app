@@ -6,7 +6,7 @@ use crate::features::home::messages as home_messages;
 use crate::features::voice::roster;
 use std::collections::HashMap;
 use stonks_core::channel_preferences::ChannelPreferences;
-use stonks_core::connection::{AppSnapshot, ClientChannel, ClientServer};
+use stonks_core::connection::{AppSnapshot, ClientChannel, ClientServer, ClientUser};
 use stonks_core::messages::read;
 use stonks_core::server::ServerSelection;
 use stonks_core::voice::VoicePhase;
@@ -224,12 +224,12 @@ impl ShellView {
             let image = self
                 .images
                 .update(cx, |images, cx| images.get(url.as_deref(), 80, cx));
-            let avatar = stonks_ui::components::presence_avatar(
+            let avatar = stonks_ui::components::presence_avatar_with_device(
                 &theme,
                 peer.map_or(name.as_str(), home_messages::user_name),
                 peer.is_some_and(|user| user.online),
-                peer.and_then(|user| user.status.as_ref())
-                    .and_then(|status| status.presence.as_deref()),
+                peer.and_then(ClientUser::displayed_presence),
+                peer.is_some_and(|user| user.mobile_online),
                 image,
             );
             rail = rail.child(
@@ -324,19 +324,26 @@ impl ShellView {
                     ),
             );
         }
+        let displayed_presence = user.and_then(ClientUser::displayed_presence);
+        let automatically_away = user.is_some_and(ClientUser::is_automatically_away);
         rail.child(server_buttons).child(
             Button::new("rail-account", theme)
                 .variant(ButtonVariant::Rail)
-                .leading(stonks_ui::components::presence_avatar(
+                .accessibility_label(t("accountPresence.menu.account"))
+                .tooltip(self.account_presence.tooltip(automatically_away))
+                .leading(stonks_ui::components::presence_avatar_with_device(
                     &theme,
                     user.map(|u| u.username.as_str()).unwrap_or("?"),
                     user.is_some(),
-                    user.and_then(|u| u.status.as_ref())
-                        .and_then(|s| s.presence.as_deref()),
+                    displayed_presence,
+                    false, // This account avatar is rendered by the connected desktop client.
                     own_image,
                 ))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_account_settings(window, cx);
+                }))
+                .on_right_click(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.open_account_presence_menu(event.position, window, cx);
                 })),
         )
     }

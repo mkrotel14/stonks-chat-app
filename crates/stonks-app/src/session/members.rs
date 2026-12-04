@@ -50,6 +50,8 @@ fn wire(value: &mut Value) {
     for (projected, wire) in [
         ("id", "_id"),
         ("displayName", "display_name"),
+        ("mobileOnline", "mobile_online"),
+        ("autoAway", "auto_away"),
         ("contentType", "content_type"),
         ("joinedAt", "joined_at"),
         ("defaultPermissions", "default_permissions"),
@@ -185,6 +187,66 @@ mod tests {
             unreads: vec![],
             voice_states: vec![],
         }
+    }
+    #[test]
+    fn mobile_presence_updates_without_erasing_the_status() {
+        let mut snapshot = snapshot();
+        assert!(!snapshot.current_user.mobile_online);
+        for (mobile, expected) in [(Some(true), true), (None, false), (Some(false), false)] {
+            apply(
+                &mut snapshot,
+                &GatewayEvent {
+                    event_type: "UserUpdate".into(),
+                    data: serde_json::json!({"id":"a","data":{"mobile_online":mobile}}),
+                },
+            );
+            assert_eq!(snapshot.current_user.mobile_online, expected);
+            assert!(snapshot.current_user.online);
+            assert_eq!(
+                snapshot
+                    .current_user
+                    .status
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .as_deref(),
+                Some("custom")
+            );
+        }
+    }
+    #[test]
+    fn automatic_away_is_live_and_does_not_change_manual_presence() {
+        let mut snapshot = snapshot();
+        let update = |snapshot: &mut AppSnapshot, data| {
+            apply(
+                snapshot,
+                &GatewayEvent {
+                    event_type: "UserUpdate".into(),
+                    data: serde_json::json!({"id":"a","data":data}),
+                },
+            );
+        };
+        update(&mut snapshot, serde_json::json!({"auto_away":true}));
+        assert_eq!(snapshot.current_user.displayed_presence(), Some("Idle"));
+        for explicit in ["Busy", "Invisible", "Focus", "Idle"] {
+            update(
+                &mut snapshot,
+                serde_json::json!({"status":{"presence":explicit}}),
+            );
+            assert_eq!(snapshot.current_user.displayed_presence(), Some(explicit));
+            assert!(!snapshot.current_user.is_automatically_away());
+        }
+        update(
+            &mut snapshot,
+            serde_json::json!({"status":{"presence":"Online"}}),
+        );
+        assert!(snapshot.current_user.is_automatically_away());
+        update(&mut snapshot, serde_json::json!({"auto_away":false}));
+        assert_eq!(snapshot.current_user.displayed_presence(), Some("Online"));
+        assert_eq!(
+            snapshot.current_user.status.unwrap().text.as_deref(),
+            Some("custom")
+        );
     }
     #[test]
     fn partial_presence_updates_keep_avatar_identity_and_other_status_fields() {

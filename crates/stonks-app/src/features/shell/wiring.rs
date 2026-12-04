@@ -79,6 +79,18 @@ impl ShellView {
                 cx.notify();
             },
         );
+        let shell = cx.weak_entity();
+        let shell_window = window.window_handle();
+        let account_keystrokes = cx.intercept_keystrokes(move |_, window, cx| {
+            if window.window_handle() == shell_window {
+                let _ = shell.update(cx, |shell, cx| shell.record_account_activity(cx));
+            }
+        });
+        let account_window_activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.record_account_activity(cx);
+            }
+        });
         let notifications_path = cx
             .global::<crate::preferences::NativePreferences>()
             .path
@@ -256,6 +268,9 @@ impl ShellView {
                     )
                 });
             if identity != this.identity {
+                this.account_presence = Default::default();
+                session.read(cx).authorization().set_idle(false);
+                this.record_account_activity(cx);
                 this.desktop_delivery = None;
                 this.composer
                     .update(cx, |composer, cx| composer.reset(window, cx));
@@ -309,6 +324,9 @@ impl ShellView {
             context_menu,
             menu_actions: Default::default(),
             _context_sub: context_sub,
+            account_presence: Default::default(),
+            _account_keystrokes: account_keystrokes,
+            _account_window_activation: account_window_activation,
             channel_settings: None,
             channel_sub: None,
             member_actions,
@@ -375,6 +393,7 @@ impl ShellView {
             home_friends: None,
             wide_friends: false,
         };
+        shell.record_account_activity(cx);
         shell.sync_home_messages(cx);
         shell.sync_friends(window, cx);
         shell.sync_composer_preferences(cx);

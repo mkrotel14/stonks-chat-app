@@ -237,7 +237,7 @@ pub(crate) fn gateway_event(value: Value) -> Option<GatewayEvent> {
 
 pub(crate) fn ready_snapshot(
     value: &Value,
-    current_user: ClientUser,
+    mut current_user: ClientUser,
 ) -> Result<AppSnapshot, String> {
     let parse = |field: &str| -> Result<Vec<Value>, String> {
         value
@@ -246,7 +246,12 @@ pub(crate) fn ready_snapshot(
             .cloned()
             .ok_or_else(|| format!("The gateway sent a malformed {field} array."))
     };
-    let users = decode_items(parse("users")?, "users")?;
+    let users: Vec<ClientUser> = decode_items(parse("users")?, "users")?;
+    if let Some(own) = users.iter().find(|user| user.id == current_user.id) {
+        // The HTTP profile intentionally omits live session metadata.
+        current_user.mobile_online = own.mobile_online;
+        current_user.auto_away = own.auto_away;
+    }
     let servers = decode_items(parse("servers")?, "servers")?;
     let channels = decode_items(parse("channels")?, "channels")?;
     let members = decode_items(parse("members")?, "members")?;
@@ -290,10 +295,44 @@ mod tests {
             avatar: None,
             status: None,
             online: true,
+            mobile_online: false,
+            auto_away: false,
             privileged: false,
             relationship: None,
             bot: None,
         }
+    }
+
+    #[test]
+    fn ready_users_accept_optional_session_presence() {
+        let ready = json!({
+            "type": "Ready",
+            "users": [
+                {"_id":"u1","username":"me","online":true,"auto_away":true},
+                {"_id":"phone","username":"phone","online":true,"mobile_online":true},
+                {"_id":"old","username":"old","online":true,"status":{"presence":"Focus"}},
+                {"_id":"unset","username":"unset","online":true,"auto_away":null,"mobile_online":null}
+            ],
+            "servers": [], "channels": [], "members": [], "channel_unreads": [], "voice_states": []
+        });
+        let snapshot = ready_snapshot(&ready, test_user()).unwrap();
+        assert_eq!(snapshot.current_user.displayed_presence(), Some("Idle"));
+        assert!(
+            snapshot
+                .users
+                .iter()
+                .find(|u| u.id == "phone")
+                .unwrap()
+                .mobile_online
+        );
+        let old = snapshot.users.iter().find(|u| u.id == "old").unwrap();
+        assert!(!old.mobile_online);
+        assert!(!old.auto_away);
+        assert_eq!(old.displayed_presence(), Some("Focus"));
+        let unset = snapshot.users.iter().find(|u| u.id == "unset").unwrap();
+        assert!(!unset.mobile_online);
+        assert!(!unset.auto_away);
+        assert_eq!(unset.displayed_presence(), None);
     }
 
     #[test]

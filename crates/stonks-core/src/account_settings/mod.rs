@@ -40,6 +40,14 @@ pub struct Profile {
 }
 
 pub const PRESENCES: [&str; 5] = ["Online", "Idle", "Focus", "Busy", "Invisible"];
+
+fn presence_body(presence: &str) -> Result<Value, CommandError> {
+    if !PRESENCES.contains(&presence) {
+        return Err(input("Choose a valid presence."));
+    }
+    // The API merges omitted status fields; do not send text or remove any fields.
+    Ok(json!({"status": {"presence": presence}}))
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProfileDraft {
     pub display_name: String,
@@ -344,6 +352,13 @@ impl AccountSettingsService {
             )
     }
 
+    pub async fn set_presence(&self, presence: &str) -> Result<(), CommandError> {
+        let body = presence_body(presence)?;
+        self.request(Method::PATCH, &["users", "@me"], Some(body), None, false)
+            .await?;
+        Ok(())
+    }
+
     pub async fn save_profile(&self, draft: &ProfileDraft) -> Result<(), CommandError> {
         self.save_profile_with_images(draft, None, None).await
     }
@@ -621,6 +636,19 @@ mod tests {
         assert_eq!(blocked_ids(&json!({"relations":[{"_id":"A","status":"Blocked"},{"_id":"A","status":"Blocked"},{"_id":"B","status":"Friend"}]})).unwrap(), ["A"]);
         assert!(blocked_ids(&json!({"relations":[{"_id":"../A","status":"Blocked"}]})).is_err());
     }
+    #[test]
+    fn presence_patch_only_sends_the_presence_field() {
+        for presence in PRESENCES {
+            assert_eq!(
+                presence_body(presence).unwrap(),
+                json!({"status": {"presence": presence}})
+            );
+        }
+        for label in ["Away", "Appear Offline", "", "online"] {
+            assert!(presence_body(label).is_err());
+        }
+    }
+
     #[test]
     fn profile_clears_blank_text_and_only_explicitly_removes_background() {
         let mut draft = ProfileDraft {

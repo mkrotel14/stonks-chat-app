@@ -122,11 +122,12 @@ impl ShellView {
                             .min_w_0()
                             .items_center()
                             .gap(px(theme.space3))
-                            .child(stonks_ui::components::presence_avatar(
+                            .child(stonks_ui::components::presence_avatar_with_device(
                                 theme,
                                 &entry.name,
                                 entry.online,
                                 entry.presence.as_deref(),
+                                entry.mobile_online,
                                 image,
                             ))
                             .child(name),

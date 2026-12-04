@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Duration, MissedTickBehavior};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use url::Url;
@@ -181,6 +181,7 @@ async fn connection_once(
     attempt: u32,
     generation: u64,
     outgoing: &mut mpsc::UnboundedReceiver<Value>,
+    idle: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
     worker.emit_status(generation, "connecting", None, attempt);
     let current_user = fetch_current_user(&worker.policy, context).await?;
@@ -201,9 +202,15 @@ async fn connection_once(
     let mut ping = time::interval(Duration::from_secs(20));
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ping.tick().await;
+    let mut ready = false;
 
     loop {
         tokio::select! {
+            changed = idle.changed(), if ready => {
+                changed.map_err(|_| "The gateway session ended.")?;
+                let idle = *idle.borrow_and_update();
+                writer.send(idle_message(idle)).await.map_err(|error| format!("Could not send gateway presence: {error}"))?;
+            }
             queued = outgoing.recv() => {
                 let Some(value) = queued else { return Err("The gateway command queue closed.".into()); };
                 writer.send(Message::Text(value.to_string().into()))
@@ -240,6 +247,15 @@ async fn connection_once(
                             },
                         )?;
                         if published {
+                            // Each new socket starts active. Replay the current idle state,
+                            // not a queue of transitions that happened during a reconnect.
+                            if !ready {
+                                let idle = *idle.borrow_and_update();
+                                if idle {
+                                    writer.send(idle_message(true)).await.map_err(|error| format!("Could not send gateway presence: {error}"))?;
+                                }
+                                ready = true;
+                            }
                             worker.emit_status(generation, "ready", None, attempt);
                         }
                     }
@@ -275,15 +291,31 @@ async fn connection_once(
     }
 }
 
+fn idle_message(idle: bool) -> Message {
+    // Older Stoat gateways ignore unrecognized client messages. Idle never uses
+    // the profile API as a fallback, since that would change the account status.
+    Message::Text(json!({"type": "SetIdle", "idle": idle}).to_string().into())
+}
+
 async fn connection_loop(
     worker: Worker,
     context: AuthenticatedContext,
     generation: u64,
     mut outgoing: mpsc::UnboundedReceiver<Value>,
+    mut idle: watch::Receiver<bool>,
 ) {
     let mut attempt = 1;
     loop {
-        match connection_once(&worker, &context, attempt, generation, &mut outgoing).await {
+        match connection_once(
+            &worker,
+            &context,
+            attempt,
+            generation,
+            &mut outgoing,
+            &mut idle,
+        )
+        .await
+        {
             Ok(()) => return,
             Err(error) => {
                 if error.contains("authentication failed") || error.contains("HTTP 401") {
@@ -316,6 +348,9 @@ pub fn start_connection(
     owner_id: Option<String>,
 ) -> Result<(), String> {
     let generation = manager.begin(owner_id)?;
+    let Some(idle) = manager.subscribe_idle(generation) else {
+        return Ok(());
+    };
     let worker = Worker {
         policy,
         manager: manager.clone(),
@@ -324,7 +359,7 @@ pub fn start_connection(
     let (outgoing, receiver) = mpsc::unbounded_channel();
     let task_manager = manager.clone();
     let task = tokio::spawn(async move {
-        connection_loop(worker, context, generation, receiver).await;
+        connection_loop(worker, context, generation, receiver, idle).await;
         task_manager.finish(generation);
     });
     manager.install(generation, task, outgoing)
@@ -432,6 +467,19 @@ mod tests {
             "ws://192.168.1.20:14702/ws",
         ))
         .is_err());
+    }
+
+    #[test]
+    fn idle_commands_report_only_the_current_socket_state() {
+        for idle in [true, false] {
+            let Message::Text(payload) = idle_message(idle) else {
+                panic!("expected a JSON text command");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(payload.as_str()).unwrap(),
+                json!({"type": "SetIdle", "idle": idle})
+            );
+        }
     }
 
     #[test]
