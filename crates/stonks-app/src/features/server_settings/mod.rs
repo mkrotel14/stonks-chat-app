@@ -1,6 +1,6 @@
 //! Native server settings with source overview, role, emoji and invite workflows.
 use crate::runtime::spawn_core;
-use crate::shared::images::Images;
+use crate::shared::{images::Images, settings_header::SettingsScroll};
 use futures_util::future::{AbortHandle, Abortable};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
@@ -25,6 +25,7 @@ use stonks_ui::{
 };
 mod actions;
 mod coordination;
+mod creation;
 mod dialogs;
 mod emoji;
 mod extra;
@@ -35,6 +36,8 @@ mod resources;
 mod roles;
 mod sync;
 mod view;
+
+pub(crate) use creation::CreationKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -92,6 +95,7 @@ pub struct ServerSettings {
     page: Page,
     settings_index: bool,
     compact_layout: bool,
+    content_scroll: SettingsScroll,
     busy: bool,
     save_request: Option<Request>,
     list_request: Option<Request>,
@@ -240,6 +244,7 @@ impl ServerSettings {
             page: Page::Overview,
             settings_index: true,
             compact_layout: f32::from(window.viewport_size().width) < 800.,
+            content_scroll: SettingsScroll::default(),
             busy: false,
             save_request: None,
             list_request: None,

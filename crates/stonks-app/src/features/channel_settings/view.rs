@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::settings_header;
 use gpui_kit::{base::FocusTrapElement as _, prelude::FluentBuilder as _};
 impl ChannelSettings {
     fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -33,11 +34,7 @@ impl ChannelSettings {
                     .gap(px(theme.space2))
                     .pb(px(theme.space3))
                     .child(
-                        Button::new("channel-settings-index-back", theme)
-                            .variant(ButtonVariant::IconSmall)
-                            .label("‹")
-                            .accessibility_label("Back")
-                            .tooltip("Back")
+                        settings_header::back_button("channel-settings-index-back", theme)
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
@@ -146,6 +143,9 @@ impl ChannelSettings {
                 self.heading_focus.focus(window, cx);
             }
         }
+        if compact && !self.compact_layout && self.settings_index {
+            self.content_scroll = SettingsScroll::default();
+        }
         self.compact_layout = compact;
         let width = if compact {
             f32::from(viewport.width)
@@ -203,76 +203,54 @@ impl ChannelSettings {
                 .focus_trap("channel-settings-focus-trap", &self.focus)
                 .into_any_element();
         }
-        let mut body = div()
-            .id("channel-settings-content")
-            .flex()
-            .flex_col()
-            .gap(px(theme.space4))
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .pt(px(if compact { 16. } else { 28. }))
-            .px(px(if compact { 16. } else { 36. }))
-            .pb(px(if compact { 24. } else { 40. }));
-        let heading = div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .min_w_0()
-            .gap(px(theme.space3))
+        let style = self.content_scroll.header(theme, compact, window, cx);
+        let heading = style
+            .heading()
+            .when(!compact, |heading| {
+                heading.children(style.eyebrow(
+                    "CHANNEL SETTINGS".into(),
+                    theme.font_size_sm,
+                    theme.font_size_md * theme.line_height_normal,
+                ))
+            })
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .gap(px(theme.space1))
-                    .child(
-                        div()
-                            .text_color(theme.text_muted)
-                            .text_size(px(theme.font_size_sm))
-                            .h(px(theme.font_size_md * theme.line_height_normal))
-                            .line_height(px(theme.font_size_md * theme.line_height_normal))
-                            .font_weight(FontWeight(750.))
-                            .child("CHANNEL SETTINGS"),
-                    )
-                    .child(
+                style
+                    .title(
                         div()
                             .id("channel-settings-heading")
                             .track_focus(&self.heading_focus)
                             .tab_index(-1)
                             .role(Role::Heading)
-                            .aria_level(1)
-                            .text_size(px(27.))
-                            .line_height(relative(theme.line_height_compact))
-                            .font_weight(FontWeight::BOLD)
-                            .child(self.page.label()),
-                    ),
+                            .aria_level(1),
+                    )
+                    .child(self.page.label()),
             );
-        body = body.child(
-            div()
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap(px(theme.space3))
-                .child(heading)
-                .when(compact, |header| {
-                    header.child(
-                        Button::new("channel-settings-back", theme)
-                            .variant(ButtonVariant::Secondary)
-                            .label(t("common.settings"))
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                    )
-                })
-                .when(!compact, |header| {
-                    header.child(
-                        UiCloseButton::new("channel-settings-close", theme)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                    )
-                }),
-        );
+        let header = style
+            .row()
+            .when(compact, |header| {
+                header.child(
+                    settings_header::back_button("channel-settings-back", theme)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                )
+            })
+            .child(heading)
+            .when(!compact, |header| {
+                header.child(
+                    UiCloseButton::new("channel-settings-close", theme)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                )
+            });
+        let mut body = self
+            .content_scroll
+            .body("channel-settings-content")
+            .flex()
+            .flex_col()
+            .gap(px(theme.space4))
+            .pt(px(theme.space4))
+            .px(px(if compact { 16. } else { 36. }))
+            .pb(px(if compact { 24. } else { 40. }));
         if let Some(error) = &self.error {
             body = body.child(Feedback::new(theme, FeedbackTone::Error, error.clone()));
         }
@@ -287,7 +265,16 @@ impl ChannelSettings {
                 cx,
             ),
         });
-        frame = frame.child(body);
+        frame = frame.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(header)
+                .child(style.body_with_fade(body)),
+        );
         frame
             .focus_trap("channel-settings-focus-trap", &self.focus)
             .into_any_element()

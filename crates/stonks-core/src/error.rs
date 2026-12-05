@@ -24,6 +24,10 @@ impl CommandError {
     pub const fn new(code: ErrorCode, message: &'static str) -> Self {
         Self { code, message }
     }
+
+    pub const fn code(&self) -> ErrorCode {
+        self.code
+    }
 }
 
 impl std::fmt::Display for CommandError {

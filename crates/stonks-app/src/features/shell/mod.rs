@@ -86,6 +86,7 @@ pub struct ShellView {
     account_settings: Option<Entity<super::settings::Settings>>,
     account_settings_sub: Option<Subscription>,
     account_settings_observe: Option<Subscription>,
+    closing_settings: Option<panels::SettingsOverlay>,
     update_details: Option<Entity<super::app::updater::details::Details>>,
     overlay_focus: Option<FocusHandle>,
     overlay_container: FocusHandle,
@@ -105,7 +106,7 @@ pub struct ShellView {
     selected_channel: Option<String>,
     _observe: Subscription,
     _preferences_observe: Subscription,
-    panel_entrance: u64,
+
     collapsed_groups: std::collections::HashSet<String>,
     collapsed_channels: std::collections::HashSet<String>,
     composer: Entity<super::conversation::composer::Composer>,

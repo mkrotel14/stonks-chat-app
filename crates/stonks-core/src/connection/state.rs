@@ -795,17 +795,26 @@ impl ConnectionManager {
             .get("default_permissions")
             .and_then(Value::as_u64)
             .unwrap_or_default();
-        let roles = server
+        let member_roles = member
             .get("roles")
-            .and_then(Value::as_object)
-            .ok_or("The server roles are unavailable.")?;
-        let mut assigned = member
-            .get("roles")
-            .and_then(Value::as_array)
+            .map(|roles| roles.as_array().ok_or("The member roles are unavailable."))
+            .transpose()?;
+        let roles = match server.get("roles") {
+            Some(roles) => Some(
+                roles
+                    .as_object()
+                    .ok_or("The server roles are unavailable.")?,
+            ),
+            // Ready omits an empty role map. Only use the defaults when there are
+            // no assigned roles that could carry an unavailable deny override.
+            None if member_roles.is_none_or(Vec::is_empty) => None,
+            None => return Err("The server roles are unavailable.".into()),
+        };
+        let mut assigned = member_roles
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter_map(|id| roles.get(id).map(|role| (id, role)))
+            .filter_map(|id| roles?.get(id).map(|role| (id, role)))
             .collect::<Vec<_>>();
         assigned.sort_by_key(|(_, role)| {
             std::cmp::Reverse(role.get("rank").and_then(Value::as_i64).unwrap_or_default())

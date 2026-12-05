@@ -20,7 +20,7 @@ use super::super::{
     attachment_url, media_player, message_timestamp, ulid_timestamp_ms, Images, MediaPlayers,
     OpenImage, Reactions, RevealMedia, Timeline, ViewerImage,
 };
-use super::{author, embeds, layout, navigation, system};
+use super::{author, embeds, layout, media, navigation, system};
 
 pub(super) struct RowRenderer {
     pub(super) theme: Theme,
@@ -575,10 +575,23 @@ fn message_row(
                 .as_deref()
                 .or(attachment.url.as_deref())
                 .map(str::to_owned);
-            let preview_url = attachment_url(attachment).map(str::to_owned);
-            let image_name = attachment.filename.clone();
-            let dims = attachment.width.zip(attachment.height);
-            let open = on_image.clone();
+            let target = viewer_url.map(|url| {
+                let mut image = ViewerImage::new(url, attachment.filename.clone());
+                if let Some(preview) = attachment_url(attachment) {
+                    image = image.preview(preview);
+                }
+                if let Some((w, h)) = attachment.width.zip(attachment.height) {
+                    if let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) {
+                        image = image.dimensions(w, h);
+                    }
+                }
+                image
+            });
+            let thumbnail = attachment_images
+                .get(index)
+                .and_then(|(image, _)| image.clone());
+            let (probe, activate) =
+                media::thumbnail_opening(target, thumbnail.clone(), ObjectFit::Contain, &on_image);
             row = row.child(
                 stonks_ui::components::media::image_opener(
                     ElementId::Name(format!("open-image-{}-{}", message.id, attachment.id).into()),
@@ -586,39 +599,25 @@ fn message_row(
                     t("messages.viewImage"),
                 )
                 .self_start()
-                .on_click(move |_, window, cx| {
-                    if let Some(url) = &viewer_url {
-                        let mut image = ViewerImage::new(url.clone(), image_name.clone());
-                        if let Some(preview) = &preview_url {
-                            image = image.preview(preview.clone());
-                        }
-                        if let Some((w, h)) = dims {
-                            if let Ok((w, h)) =
-                                u32::try_from(w).and_then(|w| u32::try_from(h).map(|h| (w, h)))
-                            {
-                                image = image.dimensions(w, h);
-                            }
-                        }
-                        open(image, window, cx);
-                        cx.stop_propagation();
-                    }
-                })
-                .child(stonks_ui::components::image_attachment(
-                    theme,
-                    if attachment_images
-                        .get(index)
-                        .is_some_and(|(_, failed)| *failed)
-                    {
-                        &attachment.filename
-                    } else {
-                        ""
-                    },
-                    attachment_images
-                        .get(index)
-                        .and_then(|(image, _)| image.clone()),
-                    (attachment.width, attachment.height),
-                    available_width,
-                )),
+                .on_click(activate)
+                .child(
+                    stonks_ui::components::image_attachment(
+                        theme,
+                        if attachment_images
+                            .get(index)
+                            .is_some_and(|(_, failed)| *failed)
+                        {
+                            &attachment.filename
+                        } else {
+                            ""
+                        },
+                        thumbnail,
+                        (attachment.width, attachment.height),
+                        available_width,
+                    )
+                    .relative()
+                    .children(probe),
+                ),
             );
             if attachment_images
                 .get(index)

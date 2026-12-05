@@ -4,6 +4,7 @@ use crate::shared::images::{ImageLoadState, Images};
 use gpui_kit::base::{FocusTrapElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::sync::Arc;
 use stonks_ui::{
     components::{Button, ButtonVariant, UiCloseButton},
     i18n::t,
@@ -11,7 +12,10 @@ use stonks_ui::{
     Theme,
 };
 mod geometry;
+mod opening;
+pub(crate) use geometry::ImageFrame;
 use geometry::{natural_size, Geometry, Zoom};
+use opening::Opening;
 
 const SOURCE_SCOPE: &str = "image-viewer";
 const DECODE_EDGE: u32 = 4096;
@@ -23,6 +27,8 @@ pub struct ViewerImage {
     pub name: String,
     pub dimensions: Option<(u32, u32)>,
     pub preview_url: Option<String>,
+    thumbnail: Option<Arc<RenderImage>>,
+    opening_frame: Option<ImageFrame>,
 }
 impl ViewerImage {
     pub fn new(url: impl Into<String>, name: impl Into<String>) -> Self {
@@ -36,7 +42,18 @@ impl ViewerImage {
             },
             dimensions: None,
             preview_url: None,
+            thumbnail: None,
+            opening_frame: None,
         }
+    }
+    pub(crate) fn with_thumbnail(
+        mut self,
+        image: Arc<RenderImage>,
+        frame: Option<ImageFrame>,
+    ) -> Self {
+        self.thumbnail = Some(image);
+        self.opening_frame = frame;
+        self
     }
     /// A separately addressed timeline thumbnail can be reused immediately
     /// while the original URL is fetched. Invalid/duplicate hints are ignored.
@@ -70,6 +87,7 @@ pub struct ImageViewer {
     images: Entity<Images>,
     target: Option<ViewerImage>,
     zoom: Zoom,
+    opening: Option<Opening>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     opener: Option<WeakFocusHandle>,
@@ -93,6 +111,7 @@ impl ImageViewer {
             images,
             target: None,
             zoom: Zoom::default(),
+            opening: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             opener: None,
@@ -102,7 +121,7 @@ impl ImageViewer {
     pub fn is_open(&self) -> bool {
         self.target.is_some()
     }
-    pub fn open(&mut self, image: ViewerImage, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, mut image: ViewerImage, window: &mut Window, cx: &mut Context<Self>) {
         if self.target.is_none() {
             self.opener = window.focused(cx).map(|focus| focus.downgrade());
         }
@@ -111,6 +130,11 @@ impl ImageViewer {
         self.images.update(cx, |images, _| {
             images.set_sources(SOURCE_SCOPE, image.sources())
         });
+        self.opening = image
+            .opening_frame
+            .take()
+            .filter(|_| !cx.reduce_motion())
+            .map(|source| Opening::new(source, window.viewport_size()));
         self.target = Some(image);
         self.focus.focus(window, cx);
         cx.notify();
@@ -146,6 +170,7 @@ impl ImageViewer {
     }
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.target = None;
+        self.opening = None;
         self.zoom = Zoom::default();
         self.scroll = ScrollHandle::new();
         self.images.update(cx, |images, _| {
@@ -155,6 +180,7 @@ impl ImageViewer {
     }
     fn zoom(&mut self, direction: i8, cx: &mut Context<Self>) {
         if self.target.is_some() && self.zoom.change(direction) {
+            self.opening = None;
             cx.notify();
         }
     }
@@ -215,7 +241,7 @@ impl Render for ImageViewer {
                 if state == ImageLoadState::Ready {
                     original
                 } else {
-                    preview.or(original)
+                    preview.or(original).or_else(|| target.thumbnail.clone())
                 },
                 state,
             )
@@ -232,7 +258,26 @@ impl Render for ImageViewer {
             natural,
             self.zoom.value(),
         );
+        let opening = self.opening.as_mut().and_then(|opening| {
+            let thumbnail = target.thumbnail.as_ref()?;
+            let (frame, phase) = opening.sample(window, cx, &geometry, thumbnail)?;
+            Some((
+                opening::element(frame, thumbnail.clone(), target.name.clone()),
+                phase,
+            ))
+        });
+        let (opening_image, scrim_phase) = if let Some((element, phase)) = opening {
+            (Some(element), phase)
+        } else {
+            self.opening = None;
+            (None, 1.)
+        };
         let has_image = image.is_some();
+        if opening_image.is_none() && has_image && state == ImageLoadState::Ready {
+            if let Some(target) = self.target.as_mut() {
+                target.thumbnail = None;
+            }
+        }
         let feedback = feedback_for(state, has_image);
         let mut content = div()
             .id("image-viewer-content")
@@ -243,7 +288,7 @@ impl Render for ImageViewer {
             .flex_shrink_0()
             .w(px(geometry.content.0))
             .h(px(geometry.content.1));
-        if let Some(image) = image {
+        if let Some(image) = image.filter(|_| opening_image.is_none()) {
             content = content.child(
                 img(image.clone())
                     .id(("image-viewer-image", image.id.0))
@@ -421,7 +466,7 @@ impl Render for ImageViewer {
             .min_h_0()
             .overflow_hidden()
             .bg(Rgba {
-                a: 0.9,
+                a: 0.9 * scrim_phase,
                 ..theme.shadow_viewer.color
             })
             .text_color(theme.text)
@@ -444,6 +489,7 @@ impl Render for ImageViewer {
                 }
             }))
             .child(stage)
+            .children(opening_image)
             .child(metadata)
             .child(actions)
             .focus_trap("image-viewer-focus-trap", &self.focus)

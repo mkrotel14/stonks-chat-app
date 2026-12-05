@@ -1,5 +1,6 @@
 //! Settings frame, navigation, and page composition.
 use super::*;
+use crate::shared::settings_header;
 use stonks_ui::components::UiCloseButton;
 
 impl ServerSettings {
@@ -36,11 +37,7 @@ impl ServerSettings {
                     .gap(px(theme.space2))
                     .pb(px(theme.space3))
                     .child(
-                        Button::new("server-settings-index-back", theme)
-                            .variant(ButtonVariant::IconSmall)
-                            .label("‹")
-                            .accessibility_label("Back")
-                            .tooltip("Back")
+                        settings_header::back_button("server-settings-index-back", theme)
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
@@ -167,6 +164,10 @@ impl Render for ServerSettings {
                 self.extra.heading_focus.focus(window, cx);
             }
         }
+        if compact != self.compact_layout {
+            // Desktop and compact bodies have different scroll identities.
+            self.content_scroll = SettingsScroll::default();
+        }
         self.compact_layout = compact;
         let index = compact && self.settings_index;
         let width = if compact {
@@ -221,8 +222,46 @@ impl Render for ServerSettings {
             frame = frame.child(self.navigation(theme, true, cx));
         } else {
             let padding = if compact { 16. } else { 36. };
-            let mut body = div()
-                .id(if compact {
+            let style = self.content_scroll.header(theme, compact, window, cx);
+            let heading = style
+                .heading()
+                .when(!compact, |heading| {
+                    heading.children(style.eyebrow(
+                        t("serverSettings.title").to_uppercase(),
+                        theme.font_size_sm,
+                        theme.font_size_md * 1.5,
+                    ))
+                })
+                .child(
+                    style
+                        .title(
+                            div()
+                                .id("server-settings-heading")
+                                .track_focus(&self.extra.heading_focus)
+                                .tab_index(-1),
+                        )
+                        .child(t(self.page.key())),
+                );
+            let header = style
+                .row()
+                .when(compact, |header| {
+                    header.child(
+                        settings_header::back_button("server-settings-back", theme)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    )
+                })
+                .child(heading)
+                .when(!compact, |header| {
+                    header.child(
+                        UiCloseButton::new("server-settings-close", theme)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    )
+                });
+            let mut body = self
+                .content_scroll
+                .body(if compact {
                     self.page.key()
                 } else {
                     "server-settings-content"
@@ -230,70 +269,9 @@ impl Render for ServerSettings {
                 .flex()
                 .flex_col()
                 .gap(px(theme.space4))
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_y_scroll()
-                .pt(px(if compact { 16. } else { 28. }))
+                .pt(px(theme.space4))
                 .px(px(padding))
                 .pb(px(if compact { 24. } else { 40. }));
-            let heading = div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .min_w_0()
-                .gap(px(theme.space3))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .gap(px(theme.space1))
-                        .child(
-                            div()
-                                .text_color(theme.text_muted)
-                                .text_size(px(theme.font_size_sm))
-                                // CSS's inline eyebrow occupies the inherited 14px body
-                                // line box even though its own glyphs are 12px.
-                                .line_height(px(theme.font_size_md * 1.5))
-                                .font_weight(FontWeight(750.))
-                                .child(t("serverSettings.title").to_uppercase()),
-                        )
-                        .child(
-                            div()
-                                .id("server-settings-heading")
-                                .track_focus(&self.extra.heading_focus)
-                                .tab_index(-1)
-                                .text_size(px(27.))
-                                .line_height(px(27. * theme.line_height_compact))
-                                .font_weight(FontWeight::BOLD)
-                                .child(t(self.page.key())),
-                        ),
-                );
-            body = body.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(theme.space3))
-                    .child(heading)
-                    .when(compact, |header| {
-                        header.child(
-                            Button::new("server-settings-back", theme)
-                                .variant(ButtonVariant::Secondary)
-                                .label(t("common.settings"))
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                        )
-                    })
-                    .when(!compact, |header| {
-                        header.child(
-                            UiCloseButton::new("server-settings-close", theme)
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                        )
-                    }),
-            );
             if let Some(error) = &self.error {
                 body = body.child(Feedback::new(theme, FeedbackTone::Error, error.clone()));
             }
@@ -319,7 +297,16 @@ impl Render for ServerSettings {
                     cx,
                 ),
             });
-            frame = frame.child(body);
+            frame = frame.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(header)
+                    .child(style.body_with_fade(body)),
+            );
         }
         let mut root = div()
             .relative()

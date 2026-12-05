@@ -10,6 +10,7 @@ impl ShellView {
         server_id: String,
         theme: &Theme,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let total: usize = groups.iter().map(|group| group.members.len()).sum();
@@ -40,6 +41,12 @@ impl ShellView {
         for group in groups {
             let group_id = group.id.clone();
             let collapsed = self.collapsed_groups.contains(&group.id);
+            let disclosure = motion::Disclosure::new(
+                format!("member-disclosure-{server_id}-{group_id}"),
+                collapsed,
+                window,
+                cx,
+            );
             let icon = self.images.update(cx, |images, cx| {
                 images.get(group.icon_url.as_deref(), 34, cx)
             });
@@ -51,19 +58,13 @@ impl ShellView {
                 .text_size(px(theme.font_size_xs))
                 .text_color(theme.text_muted)
                 .gap(px(theme.space2))
-                .child(motion::disclosure(
-                    format!("member-disclosure-{group_id}"),
-                    collapsed,
-                    theme.text_muted,
-                    14.,
-                    true,
-                ));
+                .child(disclosure.chevron(theme.text_muted, 14.));
             if let Some(icon) = icon {
                 heading = heading.child(img(icon).size(px(17.)).rounded(px(theme.radius_pill)));
             }
             heading =
                 heading.child(format!("{} — {}", group.name, group.members.len()).to_uppercase());
-            let mut section = div().flex().flex_col().gap(px(theme.space2)).child(
+            let mut section = div().flex().flex_col().flex_shrink_0().child(
                 Button::new(
                     ElementId::Name(format!("member-group-{group_id}").into()),
                     *theme,
@@ -78,10 +79,11 @@ impl ShellView {
                     cx.notify();
                 })),
             );
-            if !collapsed {
+            if disclosure.has_rows() {
                 let mut rows = div()
                     .flex()
                     .flex_col()
+                    .pt(px(theme.space2))
                     .pl(px(theme.space4))
                     .gap(px(theme.space1));
                 for entry in group.members {
@@ -178,7 +180,7 @@ impl ShellView {
                             .child(row),
                     );
                 }
-                section = section.child(rows);
+                section = section.child(disclosure.rows(rows, px(width - 2. * theme.space3)));
             }
             content = content.child(section);
         }

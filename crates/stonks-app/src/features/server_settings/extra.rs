@@ -2,8 +2,8 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 use stonks_core::connection::ConnectionManager;
 
-#[derive(Clone)]
 pub enum Dialog {
+    CreateEntry(super::creation::CreateEntry),
     CreateRole,
     DeleteRole(String, String),
     Emoji(ServerEmoji),

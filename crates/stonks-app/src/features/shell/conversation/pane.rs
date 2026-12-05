@@ -14,8 +14,12 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.message_panel
-            .update(cx, |panel, cx| panel.reset(window, cx));
+        self.message_panel.update(cx, |panel, cx| {
+            panel.begin_close(cx);
+        });
+        if self.overlay_focus.is_none() && self.message_panel.read(cx).contains_focus(window, cx) {
+            window.blur(cx);
+        }
         self.restore_overlay_focus(window, cx);
         cx.notify();
     }
@@ -37,7 +41,7 @@ impl ShellView {
             self.overlay_focus = window.focused(cx);
         }
         self.drawer = None;
-        self.panel_entrance = self.panel_entrance.wrapping_add(1);
+
         self.message_panel
             .update(cx, |panel, cx| panel.open(mode, channel, window, cx));
         cx.notify();

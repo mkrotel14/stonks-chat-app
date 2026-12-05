@@ -77,10 +77,18 @@ impl ServerRail {
 
 impl ShellView {
     pub(super) fn fitted_explorer_widths(&self, viewport: f32) -> (f32, f32) {
+        self.fitted_explorer_widths_for(viewport, self.show_channels)
+    }
+
+    pub(super) fn fitted_explorer_widths_for(
+        &self,
+        viewport: f32,
+        channels_open: bool,
+    ) -> (f32, f32) {
         fitted_widths(
             viewport,
             self.rail_width(),
-            if self.show_channels {
+            if channels_open {
                 self.channel_width
             } else {
                 0.
@@ -233,6 +241,7 @@ impl ShellView {
         member: f32,
         channels_visible: bool,
         members_visible: bool,
+        rail_width: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -330,8 +339,8 @@ impl ShellView {
                 .size_0(),
             );
         }
-        if !self.rail_hidden() {
-            root = root.child(self.rail_grip(RAIL_WIDTH, *theme, cx));
+        if !self.rail_hidden() && rail_width == RAIL_WIDTH {
+            root = root.child(self.rail_grip(rail_width, *theme, cx));
         }
         for (is_member, visible, current) in [
             (false, channels_visible, channel),
@@ -398,7 +407,7 @@ impl ShellView {
                     .w(px(9.))
                     .when(is_member, |handle| handle.right(px(member - 4.5)))
                     .when(!is_member, |handle| {
-                        handle.left(px(self.rail_width() + channel - 4.5))
+                        handle.left(px(rail_width + channel - 4.5))
                     })
                     .child(handle),
             );

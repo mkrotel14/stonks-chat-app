@@ -1,6 +1,11 @@
 //! Server settings mutations, with validated targets and canonical snapshots.
 use super::*;
-use crate::connection::{ClientRole, PermissionOverride};
+use crate::{
+    channel_actions::MANAGE_CHANNEL,
+    connection::{
+        ClientCategory, ClientChannel, ClientRole, ConnectionManager, PermissionOverride,
+    },
+};
 
 fn input(message: &'static str) -> CommandError {
     error(ErrorCode::InvalidInput, message)
@@ -27,6 +32,107 @@ fn code(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChannelKind {
+    #[default]
+    Text,
+    Voice,
+}
+
+impl ChannelKind {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Voice => "Voice",
+        }
+    }
+}
+
+fn require_creation_permission(
+    policy: &HttpPolicy,
+    account: &AuthenticatedContext,
+    manager: &ConnectionManager,
+    server_id: &str,
+) -> Result<(), CommandError> {
+    if !policy.is_authenticated_context_current(account) {
+        return Err(error(
+            ErrorCode::AuthenticationFailed,
+            "Log in again to create channels or categories.",
+        ));
+    }
+    manager
+        .require_server_permission(server_id, MANAGE_CHANNEL)
+        .map_err(|_| {
+            error(
+                ErrorCode::AuthenticationFailed,
+                "Your account does not have permission to create channels or categories in this server.",
+            )
+        })
+}
+
+/// Create an uncategorized channel without modifying the category list.
+pub async fn create_channel(
+    policy: &HttpPolicy,
+    account: &AuthenticatedContext,
+    manager: &ConnectionManager,
+    server_id: &str,
+    channel_name: &str,
+    kind: ChannelKind,
+) -> Result<ClientChannel, CommandError> {
+    ids(server_id, None)?;
+    let channel_name = name(channel_name)?;
+    require_creation_permission(policy, account, manager, server_id)?;
+    let value = request_in_context(
+        policy,
+        account,
+        Method::POST,
+        &["servers", server_id, "channels"],
+        Some(json!({"name":channel_name,"type":kind.wire_name()})),
+    )
+    .await?
+    .ok_or_else(invalid)?;
+    let channel: ClientChannel = serde_json::from_value(value).map_err(|_| invalid())?;
+    if channel.server.as_deref() != Some(server_id)
+        || !valid_id(&channel.id)
+        || !matches!(
+            channel.channel_type.as_str(),
+            "TextChannel" | "VoiceChannel"
+        )
+        || channel.is_voice() != (kind == ChannelKind::Voice)
+    {
+        return Err(invalid());
+    }
+    Ok(channel)
+}
+
+/// Append through the server's dedicated endpoint. A server without this route
+/// returns NotFound; replacing the full category list is never a fallback.
+pub async fn create_category(
+    policy: &HttpPolicy,
+    account: &AuthenticatedContext,
+    manager: &ConnectionManager,
+    server_id: &str,
+    category_name: &str,
+) -> Result<ClientCategory, CommandError> {
+    ids(server_id, None)?;
+    let category_name = name(category_name)?;
+    require_creation_permission(policy, account, manager, server_id)?;
+    let value = request_in_context(
+        policy,
+        account,
+        Method::POST,
+        &["servers", server_id, "categories"],
+        Some(json!({"name":category_name})),
+    )
+    .await?
+    .ok_or_else(invalid)?;
+    let category: ClientCategory = serde_json::from_value(value).map_err(|_| invalid())?;
+    if name(&category.id).is_err() || name(&category.title).is_err() {
+        return Err(invalid());
+    }
+    Ok(category)
 }
 
 pub async fn refresh_server(
@@ -421,12 +527,18 @@ mod tests {
     async fn mock(
         responses: Vec<Value>,
     ) -> (HttpPolicy, tokio::task::JoinHandle<Vec<(String, Value)>>) {
+        mock_with_status(responses.into_iter().map(|body| ("200 OK", body)).collect()).await
+    }
+
+    async fn mock_with_status(
+        responses: Vec<(&'static str, Value)>,
+    ) -> (HttpPolicy, tokio::task::JoinHandle<Vec<(String, Value)>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}/api/", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
             let mut requests = vec![];
-            for response in responses {
+            for (status, response) in responses {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut header = Vec::new();
                 loop {
@@ -459,7 +571,7 @@ mod tests {
                 stream
                     .write_all(
                         format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
                             body
                         )
@@ -472,6 +584,247 @@ mod tests {
         });
         (super::super::tests::policy(api), task)
     }
+    fn channel_authorization(permissions: u64) -> ConnectionManager {
+        let manager = ConnectionManager::default();
+        let generation = manager.begin(None).unwrap();
+        manager
+            .publish_ready(
+                generation,
+                json!({
+                    "currentUser":{"_id":"member"},
+                    "ready":{
+                        "servers":[{
+                            "_id":"server","owner":"owner",
+                            "roles":{"role":{"rank":1,"permissions":{"a":permissions,"d":0}}}
+                        }],
+                        "members":[{"_id":{"server":"server","user":"member"},"roles":["role"]}],
+                        "channels":[]
+                    }
+                }),
+                || Ok(()),
+            )
+            .unwrap();
+        manager
+    }
+
+    #[test]
+    fn channel_creation_honors_default_permission_with_omitted_empty_roles() {
+        let manager = ConnectionManager::default();
+        let generation = manager.begin(None).unwrap();
+        let mut snapshot = json!({
+            "currentUser":{"_id":"member"},
+            "ready":{
+                "servers":[{"_id":"server","owner":"owner","default_permissions":MANAGE_CHANNEL}],
+                "members":[{"_id":{"server":"server","user":"member"}}]
+            }
+        });
+        manager
+            .publish_ready(generation, snapshot.clone(), || Ok(()))
+            .unwrap();
+        assert!(manager
+            .require_server_permission("server", MANAGE_CHANNEL)
+            .is_ok());
+        snapshot["ready"]["members"][0]["roles"] = json!(["unavailable-role"]);
+        manager
+            .publish_ready(generation, snapshot, || Ok(()))
+            .unwrap();
+        assert!(manager
+            .require_server_permission("server", MANAGE_CHANNEL)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn channel_creation_posts_text_and_voice_without_category_replacement() {
+        let text = json!({"_id":"text","channel_type":"TextChannel","server":"server"});
+        let voice =
+            json!({"_id":"voice","channel_type":"TextChannel","server":"server","voice":{}});
+        let (policy, requests) = mock(vec![text, voice]).await;
+        let account = policy.authenticated_context().unwrap();
+        let manager = channel_authorization(MANAGE_CHANNEL);
+        let text = create_channel(
+            &policy,
+            &account,
+            &manager,
+            "server",
+            "  General  ",
+            ChannelKind::Text,
+        )
+        .await
+        .unwrap();
+        let voice = create_channel(
+            &policy,
+            &account,
+            &manager,
+            "server",
+            "Lounge",
+            ChannelKind::Voice,
+        )
+        .await
+        .unwrap();
+        assert!(!text.is_voice());
+        assert!(voice.is_voice());
+        assert_eq!(
+            requests.await.unwrap(),
+            vec![
+                (
+                    "POST /api/servers/server/channels HTTP/1.1".into(),
+                    json!({"name":"General","type":"Text"})
+                ),
+                (
+                    "POST /api/servers/server/channels HTTP/1.1".into(),
+                    json!({"name":"Lounge","type":"Voice"})
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_creation_rejects_invalid_input_insufficient_permission_and_stale_account() {
+        let (policy, requests) = mock(vec![]).await;
+        let account = policy.authenticated_context().unwrap();
+        let manager = channel_authorization(MANAGE_CHANNEL);
+        for (server, name) in [
+            ("../other", "General"),
+            ("server", "   "),
+            ("server", &"é".repeat(33)),
+        ] {
+            assert_eq!(
+                create_channel(&policy, &account, &manager, server, name, ChannelKind::Text)
+                    .await
+                    .unwrap_err(),
+                if server == "server" {
+                    input("Enter a name between 1 and 32 characters.")
+                } else {
+                    input("The settings target is invalid.")
+                }
+            );
+        }
+        // ManageServer on its own does not permit channel creation.
+        let manage_server_only = channel_authorization(1 << 1);
+        assert_eq!(
+            create_channel(
+                &policy,
+                &account,
+                &manage_server_only,
+                "server",
+                "General",
+                ChannelKind::Text
+            )
+            .await
+            .unwrap_err(),
+            error(
+                ErrorCode::AuthenticationFailed,
+                "Your account does not have permission to create channels or categories in this server."
+            )
+        );
+        policy.logout();
+        assert_eq!(
+            create_channel(
+                &policy,
+                &account,
+                &manager,
+                "server",
+                "General",
+                ChannelKind::Text
+            )
+            .await
+            .unwrap_err(),
+            error(
+                ErrorCode::AuthenticationFailed,
+                "Log in again to create channels or categories."
+            )
+        );
+        assert!(requests.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_creation_rejects_a_response_from_another_server() {
+        let (policy, requests) = mock(vec![json!({
+            "_id":"channel","channel_type":"TextChannel","server":"other"
+        })])
+        .await;
+        let account = policy.authenticated_context().unwrap();
+        let manager = channel_authorization(MANAGE_CHANNEL);
+        assert_eq!(
+            create_channel(
+                &policy,
+                &account,
+                &manager,
+                "server",
+                "General",
+                ChannelKind::Text
+            )
+            .await
+            .unwrap_err(),
+            invalid()
+        );
+        assert_eq!(requests.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn category_creation_posts_only_the_name_and_reads_the_created_category() {
+        let (policy, requests) = mock_with_status(vec![(
+            "201 Created",
+            json!({
+                "id":"new-category", "title":"General", "channels":[]
+            }),
+        )])
+        .await;
+        let account = policy.authenticated_context().unwrap();
+        let manager = channel_authorization(MANAGE_CHANNEL);
+        let category = create_category(&policy, &account, &manager, "server", "  General  ")
+            .await
+            .unwrap();
+        assert_eq!(category.id, "new-category");
+        assert_eq!(category.title, "General");
+        assert!(category.channels.is_empty());
+        assert_eq!(
+            requests.await.unwrap(),
+            vec![(
+                "POST /api/servers/server/categories HTTP/1.1".into(),
+                json!({"name":"General"})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn category_creation_reports_an_older_server_without_falling_back() {
+        let (policy, requests) = mock_with_status(vec![("404 Not Found", Value::Null)]).await;
+        let account = policy.authenticated_context().unwrap();
+        let manager = channel_authorization(MANAGE_CHANNEL);
+        let result = create_category(&policy, &account, &manager, "server", "General").await;
+        assert_eq!(result.unwrap_err().code(), ErrorCode::NotFound);
+        assert_eq!(
+            requests.await.unwrap(),
+            vec![(
+                "POST /api/servers/server/categories HTTP/1.1".into(),
+                json!({"name":"General"})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn category_creation_checks_permission_for_the_target_server() {
+        let (policy, requests) = mock(vec![]).await;
+        let account = policy.authenticated_context().unwrap();
+        let manager = channel_authorization(MANAGE_CHANNEL);
+        assert_eq!(
+            create_category(&policy, &account, &manager, "other", "General")
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::AuthenticationFailed,
+        );
+        assert_eq!(
+            create_category(&policy, &account, &manager, "server", "  ")
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidInput,
+        );
+        assert!(requests.await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn role_endpoints_preserve_names_icons_and_permission_high_bits() {
         let role = json!({"name":"Test","permissions":{"a":0,"d":0}});

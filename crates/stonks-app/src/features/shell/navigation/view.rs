@@ -357,6 +357,7 @@ impl ShellView {
         dock: Option<Div>,
         bottom_inset: Pixels,
         theme: Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         // Channel grouping: uncategorized first (server order), then each
@@ -517,13 +518,14 @@ impl ShellView {
             )
         };
 
+        let row_gap = px(3.);
         let mut channel_list = div()
             .id("channel-list")
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .gap(px(3.))
+            .gap(row_gap)
             .py(px(theme.space3))
             .pb(px(theme.space3) + bottom_inset)
             .px(px(theme.space2))
@@ -538,25 +540,26 @@ impl ShellView {
                     .iter()
                     .filter_map(|id| channels.iter().find(|channel| &channel.id == id))
                     .collect();
-                if category_channels.is_empty() {
+                if category_channels.is_empty() && !category.channels.is_empty() {
                     continue;
                 }
                 let group_id = category.id.clone();
                 let collapsed = self.collapsed_channels.contains(&group_id);
-                channel_list = channel_list.child(
+                let disclosure = motion::Disclosure::new(
+                    format!("channel-disclosure-{}-{group_id}", server.id),
+                    collapsed,
+                    window,
+                    cx,
+                );
+                let mut section = div().flex().flex_col().flex_shrink_0().child(
                     Button::new(
                         ElementId::Name(format!("channel-group-{group_id}").into()),
                         theme,
                     )
                     .variant(ButtonVariant::Heading)
+                    .expanded(!collapsed)
                     .accessibility_label(category.title.clone())
-                    .leading(motion::disclosure(
-                        format!("channel-disclosure-{group_id}"),
-                        collapsed,
-                        theme.text_muted,
-                        12.,
-                        category_channels.iter().any(|channel| channel.is_voice()),
-                    ))
+                    .leading(disclosure.chevron(theme.text_muted, 12.))
                     .trailing(
                         div()
                             .flex_1()
@@ -571,12 +574,15 @@ impl ShellView {
                         cx.notify();
                     })),
                 );
-                if collapsed {
-                    continue;
+                if disclosure.has_rows() {
+                    let rows = div().flex().flex_col().pt(row_gap).gap(row_gap).children(
+                        category_channels
+                            .iter()
+                            .map(|channel| channel_row(channel, cx)),
+                    );
+                    section = section.child(disclosure.rows(rows, px(width - 2. * theme.space2)));
                 }
-                for channel in category_channels {
-                    channel_list = channel_list.child(channel_row(channel, cx));
-                }
+                channel_list = channel_list.child(section);
             }
         }
 
@@ -587,6 +593,11 @@ impl ShellView {
             .flex_shrink_0()
             .h_full()
             .bg(theme.sidebar)
+            .when_some(active_server.map(|server| server.id.clone()), |sidebar, server| {
+                sidebar.on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_server_sidebar_menu(&server, event.position, window, cx);
+                }))
+            })
             .when(!self.focused, |sidebar| {
                 sidebar.child(
                     div()

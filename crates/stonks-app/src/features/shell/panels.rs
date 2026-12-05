@@ -1,6 +1,14 @@
 //! Shell routing for the existing Tauri header controls and overlay surfaces.
 use super::*;
 use gpui_kit::base::FocusTrapElement;
+
+#[derive(Clone)]
+pub(super) enum SettingsOverlay {
+    Account(Entity<crate::features::settings::Settings>),
+    Server(Entity<ServerSettings>),
+    Channel(Entity<crate::features::channel_settings::ChannelSettings>),
+}
+
 impl ShellView {
     pub(super) fn restore_overlay_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(focus) = self.overlay_focus.take() {
@@ -50,6 +58,7 @@ impl ShellView {
         }
         self.overlay_focus = self.overlay_focus.take().or_else(|| window.focused(cx));
         self.drawer = None;
+        self.closing_settings = None;
         self.message_panel
             .update(cx, |panel, cx| panel.reset(window, cx));
         self.voice
@@ -68,6 +77,15 @@ impl ShellView {
             &settings,
             window,
             move |this, _, event: &SettingsEvent, window, cx| {
+                if matches!(event, SettingsEvent::Close) {
+                    this.closing_settings =
+                        this.account_settings.clone().map(SettingsOverlay::Account);
+                    if this.overlay_focus.is_none() {
+                        window.blur(cx);
+                    }
+                } else {
+                    this.closing_settings = None;
+                }
                 this.clear_account_settings(cx);
                 if page.is_none() && this.focused && matches!(event, SettingsEvent::Close) {
                     this.compact_back(window, cx);
@@ -128,6 +146,7 @@ impl ShellView {
         self.message_panel
             .update(cx, |panel, cx| panel.reset(window, cx));
         self.drawer = None;
+        self.closing_settings = None;
         let authorization = self.session.read(cx).authorization();
         let settings = cx.new(|cx| {
             ServerSettings::new(
@@ -151,7 +170,16 @@ impl ShellView {
             |this, _, event: &ServerSettingsEvent, window, cx| {
                 match event {
                     ServerSettingsEvent::Close => {
-                        this.settings = None;
+                        if let Some(settings) = this
+                            .settings
+                            .take()
+                            .filter(|settings| settings.read(cx).is_settings_open())
+                        {
+                            this.closing_settings = Some(SettingsOverlay::Server(settings));
+                            if this.overlay_focus.is_none() {
+                                window.blur(cx);
+                            }
+                        }
                         this.settings_sub = None;
                         this.restore_overlay_focus(window, cx);
                     }
@@ -182,7 +210,6 @@ impl ShellView {
                     self.overlay_focus = window.focused(cx);
                 }
                 self.drawer = Some(explorer);
-                self.panel_entrance = self.panel_entrance.wrapping_add(1);
                 self.overlay_container.focus(window, cx);
                 self.message_panel
                     .update(cx, |panel, cx| panel.reset(window, cx));
@@ -281,8 +308,8 @@ impl ShellView {
             settings.update(cx, |settings, cx| settings.close(cx));
             return;
         } else if self.message_panel.read(cx).mode().is_some() {
-            self.message_panel
-                .update(cx, |panel, cx| panel.reset(window, cx));
+            self.close_message_panel(window, cx);
+            return;
         } else if self.drawer.is_some() {
             self.drawer = None;
         } else if self.timeline.read(cx).has_mentioned_user() {
@@ -297,6 +324,7 @@ impl ShellView {
         &mut self,
         mut root: Stateful<Div>,
         mut members: Option<AnyElement>,
+        members_slide: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -306,44 +334,56 @@ impl ShellView {
             a: theme.backdrop.a * 0.52,
             ..theme.backdrop
         };
-        if self.message_panel.read(cx).mode().is_some() {
-            root = root.child(div().absolute().size_full().bg(shade));
+        let panel_open = self.message_panel.read(cx).mode().is_some();
+        let panel_closing = self.message_panel.read(cx).is_closing();
+        let phase = motion::slide("message-panel-slide", panel_open, window, cx);
+        let drawer_width = px(390_f32.min((f32::from(viewport.width) - 24.).max(1.)));
+        if panel_open || (panel_closing && phase > 0.) {
+            root = root.child(div().absolute().size_full().bg(shade).opacity(phase));
             let panel = div()
                 .id("message-panel-layer")
                 .absolute()
-                .right_0()
+                .right(-drawer_width * (1. - phase))
                 .top_0()
                 .h_full()
-                .w(px(390_f32.min(f32::from(viewport.width) - 24.)))
-                .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    // Header action triggers switch modes themselves; don't dismiss first.
-                    if event.position.y < px(HEADER_HEIGHT) {
-                        return;
-                    }
-                    this.close_message_panel(window, cx);
-                }))
+                .w(drawer_width)
+                .when(panel_open, |panel| {
+                    panel.on_mouse_down_out(cx.listener(
+                        |this, event: &MouseDownEvent, window, cx| {
+                            // Header action triggers switch modes themselves; don't dismiss first.
+                            if event.position.y >= px(HEADER_HEIGHT) {
+                                this.close_message_panel(window, cx);
+                            }
+                        },
+                    ))
+                })
                 .child(self.message_panel.clone());
-            root = if self.focused {
-                root.child(motion::entrance(
-                    panel,
-                    ("message-panel-entrance", self.panel_entrance),
-                ))
-            } else {
-                root.child(panel)
-            };
+            root = root.child(panel);
+        } else if panel_closing {
+            self.message_panel
+                .update(cx, |panel, cx| panel.reset(window, cx));
         }
-        if let Some(drawer) = self.drawer {
+        let drawer = self.drawer.or_else(|| {
+            (members_slide > 0. && self.focused && members.is_some()).then_some(Explorer::Members)
+        });
+        if let Some(drawer) = drawer {
             root = root.child(
                 div()
                     .id("explorer-backdrop")
                     .absolute()
                     .size_full()
                     .bg(shade)
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.dismiss_overlay(window, cx)),
-                    ),
+                    .opacity(if drawer == Explorer::Members {
+                        members_slide
+                    } else {
+                        1.
+                    })
+                    .when(self.drawer.is_some(), |shade| {
+                        shade.occlude().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| this.dismiss_overlay(window, cx)),
+                        )
+                    }),
             );
             let content = match drawer {
                 Explorer::Channels => None,
@@ -353,14 +393,13 @@ impl ShellView {
                 let member = drawer == Explorer::Members;
                 let layer = div()
                     .id("explorer-layer")
-                    .focus_trap("explorer-focus", &self.overlay_container)
                     .absolute()
                     .when(member, |layer| {
                         layer
-                            .right_0()
+                            .right(-drawer_width * (1. - members_slide))
                             .top_0()
                             .h_full()
-                            .w(px(390_f32.min(f32::from(viewport.width) - 24.)))
+                            .w(drawer_width)
                     })
                     .when(!member, |layer| {
                         layer
@@ -375,73 +414,14 @@ impl ShellView {
                     .overflow_hidden()
                     .occlude()
                     .child(content);
-                root = if self.focused && member {
-                    root.child(motion::entrance(
-                        layer,
-                        ("members-entrance", self.panel_entrance),
-                    ))
+                root = if self.drawer.is_some() {
+                    root.child(layer.focus_trap("explorer-focus", &self.overlay_container))
                 } else {
-                    root.child(layer)
+                    root.child(layer.child(div().absolute().inset_0().occlude()))
                 };
             }
         }
-        if let Some(settings) = self.channel_settings.clone() {
-            if !self.focused && settings.read(cx).is_settings_open() {
-                root = root.child(
-                    div()
-                        .id("channel-settings-backdrop")
-                        .absolute()
-                        .size_full()
-                        .bg(theme.backdrop)
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.dismiss_overlay(window, cx)),
-                        ),
-                );
-            }
-            root = root.child(div().absolute().inset_0().child(settings));
-        }
-        if let Some(settings) = self.settings.clone() {
-            if !self.focused && settings.read(cx).is_settings_open() {
-                root = root.child(
-                    div()
-                        .id("settings-backdrop")
-                        .absolute()
-                        .size_full()
-                        .bg(theme.backdrop)
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.dismiss_overlay(window, cx)),
-                        ),
-                );
-            }
-            let entrance_id = ("server-settings-entrance", settings.entity_id());
-            root = root.child(motion::entrance(
-                div()
-                    .id("server-settings-layer")
-                    .absolute()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("server-settings-surface")
-                            .focus_trap("server-settings-focus", &self.overlay_container)
-                            .size_full()
-                            .child(settings),
-                    ),
-                entrance_id,
-            ));
-        }
-        if let Some(settings) = self.account_settings.as_ref().filter(|_| !self.focused) {
-            root = root.child(motion::account_settings(
-                div().absolute().inset_0(),
-                settings,
-            ));
-        }
+        root = self.render_settings_overlays(root, theme, window, cx);
         let timeline = self.timeline.clone();
         let action_surface = timeline.update(cx, |timeline, cx| {
             timeline.render_action_overlay(window, cx)
@@ -458,5 +438,96 @@ impl ShellView {
                     .clone(),
             );
         root.children(self.voice.read(cx).music_playlist(theme, cx))
+    }
+
+    fn render_settings_overlays(
+        &mut self,
+        mut root: Stateful<Div>,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let overlays = [
+            self.closing_settings
+                .clone()
+                .map(|settings| (settings, false)),
+            self.channel_settings
+                .clone()
+                .map(SettingsOverlay::Channel)
+                .map(|settings| (settings, true)),
+            self.settings
+                .clone()
+                .map(SettingsOverlay::Server)
+                .map(|settings| (settings, true)),
+            self.account_settings
+                .clone()
+                .filter(|_| !self.focused)
+                .map(SettingsOverlay::Account)
+                .map(|settings| (settings, true)),
+        ];
+        for (settings, open) in overlays.into_iter().flatten() {
+            let (entity_id, backdrop_id) = match &settings {
+                SettingsOverlay::Account(settings) => (settings.entity_id(), None),
+                SettingsOverlay::Server(settings) => (
+                    settings.entity_id(),
+                    settings
+                        .read(cx)
+                        .is_settings_open()
+                        .then_some("settings-backdrop"),
+                ),
+                SettingsOverlay::Channel(settings) => (
+                    settings.entity_id(),
+                    settings
+                        .read(cx)
+                        .is_settings_open()
+                        .then_some("channel-settings-backdrop"),
+                ),
+            };
+            let presence = motion::settings_presence(entity_id, open, window, cx);
+            if !presence.should_render() {
+                self.closing_settings = None;
+                continue;
+            }
+            if let Some(backdrop_id) = backdrop_id.filter(|_| !self.focused) {
+                root = root.child(
+                    div()
+                        .id(backdrop_id)
+                        .absolute()
+                        .size_full()
+                        .bg(theme.backdrop)
+                        .opacity(presence.progress)
+                        .when(open, |backdrop| {
+                            backdrop.occlude().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| this.dismiss_overlay(window, cx)),
+                            )
+                        }),
+                );
+            }
+            let content = match settings {
+                SettingsOverlay::Account(settings) => settings.into_any_element(),
+                SettingsOverlay::Channel(settings) => settings.into_any_element(),
+                SettingsOverlay::Server(settings) => {
+                    let surface = div()
+                        .id("server-settings-focus")
+                        .size_full()
+                        .child(settings);
+                    if open {
+                        surface
+                            .focus_trap("server-settings-focus", &self.overlay_container)
+                            .into_any_element()
+                    } else {
+                        surface.into_any_element()
+                    }
+                }
+            };
+            root = root.child(motion::settings_surface(
+                div().absolute().inset_0(),
+                content,
+                presence.progress,
+                !open,
+            ));
+        }
+        root
     }
 }

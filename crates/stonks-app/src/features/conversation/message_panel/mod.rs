@@ -1,6 +1,6 @@
 //! Read-only channel search and pins, with owned cancellable requests.
-use crate::shared::images::Images;
 use crate::runtime::spawn_core;
+use crate::shared::images::Images;
 use futures_util::future::{AbortHandle, Abortable};
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -47,6 +47,7 @@ pub struct MessagePanel {
     images: Entity<Images>,
     focus: FocusHandle,
     mode: Option<PanelMode>,
+    closing_mode: Option<PanelMode>,
     channel: Option<String>,
     input: Entity<InputState>,
     sort: Entity<UiSelectState>,
@@ -103,6 +104,7 @@ impl MessagePanel {
             images,
             focus: cx.focus_handle(),
             mode: None,
+            closing_mode: None,
             channel: None,
             input,
             sort,
@@ -159,21 +161,35 @@ impl MessagePanel {
         }
     }
     pub fn close(&mut self, cx: &mut Context<Self>) {
-        if self.mode.is_none() {
-            return;
+        if self.begin_close(cx) {
+            cx.emit(PanelEvent::Close);
         }
-        self.invalidate(cx);
-        self.images.update(cx, |images, _| {
-            images.set_sources("search", std::iter::empty())
-        });
-        self.mode = None;
-        cx.emit(PanelEvent::Close);
+    }
+
+    pub fn begin_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(mode) = self.mode.take() else {
+            return false;
+        };
+        self.request = None;
+        self.generation = self.generation.wrapping_add(1);
+        // Keep results only for the outgoing frame; the panel is already closed to input.
+        self.closing_mode = Some(mode);
         cx.notify();
+        true
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing_mode.is_some()
+    }
+
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
     }
     /// Clear all identity-owned state without emitting a user dismissal.
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate(cx);
         self.mode = None;
+        self.closing_mode = None;
         self.images.update(cx, |images, _| {
             images.set_sources("search", std::iter::empty())
         });
@@ -318,7 +334,8 @@ impl MessagePanel {
 impl Render for MessagePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
-        let pins = self.mode == Some(PanelMode::Pins);
+        let open = self.mode.is_some();
+        let pins = self.mode.or(self.closing_mode) == Some(PanelMode::Pins);
         let sources = self
             .results
             .messages
@@ -328,7 +345,8 @@ impl Render for MessagePanel {
         self.images
             .update(cx, |images, _| images.set_sources("search", sources));
         let mut panel = div()
-            .id("message-panel")
+            .id("message-panel-focus-trap")
+            .relative()
             .flex()
             .flex_col()
             .h_full()
@@ -532,8 +550,16 @@ impl Render for MessagePanel {
                     .on_click(cx.listener(|this, _, _, cx| this.run(true, cx))),
             );
         }
-        panel
-            .child(results)
-            .focus_trap("message-panel-focus-trap", &self.focus)
+        let panel = panel.child(results);
+        if open {
+            panel
+                .focus_trap("message-panel-focus-trap", &self.focus)
+                .into_any_element()
+        } else {
+            // Preserve layout and scroll position without letting the outgoing controls take clicks.
+            panel
+                .child(div().absolute().inset_0().occlude())
+                .into_any_element()
+        }
     }
 }

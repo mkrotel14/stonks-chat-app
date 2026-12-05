@@ -1,5 +1,6 @@
 use super::*;
 use crate::{features::settings::modules, shared::images::Images};
+use gpui_kit::base::motion::{transition, Transition};
 use gpui_kit::prelude::FluentBuilder;
 use stonks_core::connection::AppSnapshot;
 use stonks_core::voice::camera::CameraState;
@@ -48,6 +49,36 @@ impl MediaLayout {
             Self::IconOnly
         }
     }
+}
+
+fn audio_icon(
+    id: &'static str,
+    off: bool,
+    icons: [(Icon, Rgba); 2],
+    edge: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let off_mix = transition(
+        id,
+        if off { 1. } else { 0. },
+        Transition::new(Duration::from_millis(100)),
+        window,
+        cx,
+    );
+    div().relative().size(px(edge)).flex_shrink_0().children(
+        icons
+            .into_iter()
+            .zip([1. - off_mix, off_mix])
+            .filter(|&(_, opacity)| opacity > 0.)
+            .map(|((icon, color), opacity)| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(opacity)
+                    .child(icon.render(color, edge))
+            }),
+    )
 }
 
 impl Voice {
@@ -176,7 +207,7 @@ impl Voice {
         let deafened = state.is_some_and(|state| state.deafened);
         let next_mute = !state.is_some_and(|state| state.muted);
         let disabled = phase != VoicePhase::Connected;
-        let control = |id, icon: Icon, label: String, danger| {
+        let control = |id, label: String, danger| {
             Button::new(id, theme)
                 .variant(if danger {
                     ButtonVariant::DangerSubtle
@@ -184,16 +215,12 @@ impl Voice {
                     ButtonVariant::Secondary
                 })
                 .icon_only(true)
-                .leading(icon.render(
-                    if danger { theme.danger } else { theme.text },
-                    if focused_card { 20. } else { 17. },
-                ))
                 .accessibility_label(label.clone())
                 .tooltip(label)
         };
+        let control_edge = if focused_card { 20. } else { 17. };
         let mute = control(
             "voice-mute",
-            if muted { Icon::MicOff } else { Icon::Mic },
             t(if next_mute {
                 "settings.voiceSounds.mute"
             } else {
@@ -201,15 +228,18 @@ impl Voice {
             }),
             muted,
         )
+        .leading(audio_icon(
+            "voice-mute-icon",
+            muted,
+            [(Icon::Mic, theme.text), (Icon::MicOff, theme.danger)],
+            control_edge,
+            window,
+            cx,
+        ))
         .disabled(disabled || !state.is_some_and(|state| state.can_speak))
         .on_click(cx.listener(move |this, _, _, _| this.control(Control::Mute(next_mute))));
         let deafen = control(
             "voice-deafen",
-            if deafened {
-                Icon::HeadphonesOff
-            } else {
-                Icon::Headphones
-            },
             t(if deafened {
                 "settings.voiceSounds.undeafen"
             } else {
@@ -217,13 +247,23 @@ impl Voice {
             }),
             deafened,
         )
+        .leading(audio_icon(
+            "voice-deafen-icon",
+            deafened,
+            [
+                (Icon::Headphones, theme.text),
+                (Icon::HeadphonesOff, theme.danger),
+            ],
+            control_edge,
+            window,
+            cx,
+        ))
         .disabled(disabled)
         .on_click(cx.listener(move |this, _, _, _| this.control(Control::Deafen(!deafened))));
 
         let away_editor = self.render_away_editor(theme, cx);
         let leave = control(
             "voice-leave",
-            Icon::PhoneOff,
             t(if phase == VoicePhase::Connecting {
                 "common.cancel"
             } else {
@@ -231,6 +271,7 @@ impl Voice {
             }),
             true,
         )
+        .leading(Icon::PhoneOff.render(theme.danger, control_edge))
         .on_click(cx.listener(|this, _, _, cx| this.leave(cx)));
         let sharing = call.screen.state;
         let screen_active = matches!(

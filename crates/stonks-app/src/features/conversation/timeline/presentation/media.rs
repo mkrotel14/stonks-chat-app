@@ -1,7 +1,55 @@
-//! Playback ownership follows rendered media, including edits/deletions.
+//! Timeline media interactions and playback ownership.
+use super::super::super::media::image_viewer::ImageFrame;
+use super::super::{OpenImage, ViewerImage};
 use super::embeds;
-use std::collections::HashSet;
+use gpui_kit::{canvas, App, Canvas, ClickEvent, ObjectFit, RenderImage, Styled, Window};
+use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc};
 use stonks_core::messages::models::TimelineMessage;
+
+pub(super) fn thumbnail_opening(
+    target: Option<ViewerImage>,
+    thumbnail: Option<Arc<RenderImage>>,
+    fit: ObjectFit,
+    open: &OpenImage,
+) -> (
+    Option<Canvas<()>>,
+    impl Fn(&ClickEvent, &mut Window, &mut App),
+) {
+    // The probe and handler belong to this exact thumbnail instance, not its URL
+    // or the recycled list index. The canvas adds no hitbox or layout footprint.
+    let frame = Rc::new(Cell::new(None));
+    let probe = thumbnail
+        .as_ref()
+        .filter(|_| target.is_some())
+        .map(|image| {
+            let pixels = image.size(0);
+            let frame = frame.clone();
+            canvas(
+                |_, _, _| {},
+                move |bounds, (), window, _| {
+                    frame.set(ImageFrame::fitted(
+                        bounds,
+                        window.content_mask().bounds,
+                        &fit,
+                        pixels,
+                    ));
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
+    let open = open.clone();
+    let activate = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+        if let Some(mut target) = target.clone() {
+            if let Some(thumbnail) = thumbnail.clone() {
+                target = target.with_thumbnail(thumbnail, frame.get());
+            }
+            cx.stop_propagation();
+            open(target, window, cx);
+        }
+    };
+    (probe, activate)
+}
 
 pub(super) fn playable_keys(
     messages: &[TimelineMessage],

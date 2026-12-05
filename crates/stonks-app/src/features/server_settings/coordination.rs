@@ -7,7 +7,8 @@ impl ServerSettings {
             return;
         }
         self.can_manage = allowed;
-        if !allowed {
+        // The sidebar's standalone creation dialog tracks ManageChannel, not ManageServer.
+        if !allowed && self.creation_account().is_none() {
             self.extra.picker = None;
             self.extra.emoji.preview_task = None;
             self.extra.picker_generation = self.extra.picker_generation.wrapping_add(1);
@@ -45,6 +46,7 @@ impl ServerSettings {
         if self.extra.frame_visible && self.compact_layout && !self.settings_index {
             if !self.busy {
                 self.settings_index = true;
+                self.content_scroll = SettingsScroll::default();
                 self.extra.previous_focus =
                     Some(self.extra.navigation_focus[self.page.index()].clone());
                 self.extra.restore_focus = true;

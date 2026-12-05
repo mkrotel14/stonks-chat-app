@@ -3,6 +3,7 @@ use super::super::super::media::{
     image_viewer::ViewerImage,
     media_player::{self, MediaPlayers},
 };
+use super::media::thumbnail_opening;
 use crate::shared::images::Images;
 use gpui_kit::*;
 use stonks_core::messages::models::TimelineEmbed;
@@ -186,20 +187,20 @@ fn image_view(
             )
         })
         .unwrap_or((None, None));
-    let open = open_image.clone();
     let target = ViewerImage::new(url, name);
+    let (probe, activate) =
+        thumbnail_opening(Some(target), poster.clone(), ObjectFit::Contain, open_image);
     components::media::image_opener(
         ElementId::Name(format!("{id}-image").into()),
         theme,
         t("messages.viewImage"),
     )
-    .on_click(move |_, window, cx| {
-        cx.stop_propagation();
-        open(target.clone(), window, cx);
-    })
-    .child(components::image_attachment(
-        theme, name, poster, dimensions, width,
-    ))
+    .on_click(activate)
+    .child(
+        components::image_attachment(theme, name, poster, dimensions, width)
+            .relative()
+            .children(probe),
+    )
     .into_any_element()
 }
 pub fn render_content(
@@ -297,8 +298,9 @@ pub fn render(
             ),
         );
     } else if let Some(url) = preview.poster {
-        let open = open_image.clone();
         let target = ViewerImage::new(url, &title);
+        let (probe, activate) =
+            thumbnail_opening(Some(target), poster.clone(), ObjectFit::Cover, open_image);
         let mut image = components::media::image_opener(
             ElementId::Name(format!("{id}-poster").into()),
             theme,
@@ -309,10 +311,9 @@ pub fn render(
         .mt(px(theme.space3))
         .rounded(px(theme.radius_sm))
         .bg(theme.canvas)
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            open(target.clone(), window, cx);
-        });
+        .relative()
+        .on_click(activate)
+        .children(probe);
         if let Some(poster) = poster {
             image = image.child(
                 img(poster)

@@ -1,17 +1,23 @@
 //! Shared context-menu dispatch and live settings synchronization.
-use super::super::channel_settings::ChannelDanger;
+use super::super::{channel_settings::ChannelDanger, server_settings::CreationKind};
 use super::navigation::notifications;
 use super::*;
 use std::collections::HashMap;
 use stonks_core::{
     channel_actions::ChannelAccess,
     channel_preferences::{Change, NotificationMode},
+    http::AuthenticatedContext,
     member_actions::Action,
 };
 use stonks_ui::components::MenuEntry;
 #[derive(Clone)]
 pub(super) enum MenuAction {
     AccountPresence(&'static str),
+    CreateServerEntry {
+        server: String,
+        account: AuthenticatedContext,
+        kind: CreationKind,
+    },
     ChannelSettings(String),
     ChannelDanger(String, ChannelDanger),
     Invite(String),
@@ -37,6 +43,11 @@ impl ShellView {
     ) {
         match action {
             MenuAction::AccountPresence(presence) => self.set_account_presence(presence, cx),
+            MenuAction::CreateServerEntry {
+                server,
+                account,
+                kind,
+            } => self.open_sidebar_creation(server, account, kind, window, cx),
             MenuAction::ChannelSettings(channel) => {
                 self.open_channel_settings(channel, None, window, cx)
             }
@@ -97,6 +108,17 @@ impl ShellView {
             .unwrap_or_default()
     }
     pub(super) fn refresh_interactions(&mut self, cx: &mut Context<Self>) {
+        if self.settings.as_ref().is_some_and(|settings| {
+            let settings = settings.read(cx);
+            settings.creation_account().is_some_and(|account| {
+                self.home
+                    || self.selected_server.as_deref() != Some(settings.server_id())
+                    || !self.policy.is_authenticated_context_current(account)
+            })
+        }) {
+            self.settings = None;
+            self.settings_sub = None;
+        }
         if let Some(settings) = self.settings.clone() {
             let names = self.settings_user_names(cx);
             let id = settings.read(cx).server_id().to_owned();

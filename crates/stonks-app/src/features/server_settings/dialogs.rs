@@ -27,6 +27,7 @@ impl ServerSettings {
         self.error = None;
         self.notice = None;
         match &dialog {
+            Dialog::CreateEntry(form) => form.focus(window, cx),
             Dialog::CreateRole => {
                 self.extra.roles.role_name.update(cx, |input, cx| {
                     input.set_value("", window, cx);
@@ -74,6 +75,7 @@ impl ServerSettings {
     pub(super) fn render_dialog(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.extra.dialog.as_ref()?;
         let (title, description) = match dialog {
+            Dialog::CreateEntry(form) => form.heading(&self.server.name),
             Dialog::CreateRole => (t("serverSettings.createRole"), String::new()),
             Dialog::DeleteRole(_, name) => (
                 t_vars("serverSettings.deleteRoleTitle", &[("name", name)]),
@@ -103,6 +105,7 @@ impl ServerSettings {
         let content = div().flex().flex_col().gap(px(theme.space4));
         let footer = div().flex().flex_wrap().justify_end().gap(px(theme.space2));
         let (mut content, footer) = match dialog {
+            Dialog::CreateEntry(form) => self.creation_form(form, theme, cx, content, footer),
             Dialog::CreateRole | Dialog::DeleteRole(..) => {
                 self.role_dialog(dialog, theme, cx, content, footer)
             }

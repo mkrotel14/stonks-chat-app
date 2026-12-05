@@ -1,5 +1,5 @@
 //! Channel settings and destructive-action confirmations, ported from Tauri.
-use crate::runtime::spawn_core;
+use crate::{runtime::spawn_core, shared::settings_header::SettingsScroll};
 use futures_util::future::{AbortHandle, Abortable};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
@@ -11,15 +11,14 @@ use stonks_core::{
     http::HttpPolicy,
 };
 use stonks_ui::{
-    Theme,
     components::select::{IndexPath, SearchableVec},
     components::{
-        Button, ButtonVariant, Feedback, FeedbackTone, SettingsInput, Switch, UiCloseButton,
-        UiSelect, UiSelectEvent, UiSelectOption, UiSelectState, input_field, settings_field,
-        settings_row, settings_section,
+        input_field, settings_field, settings_row, settings_section, Button, ButtonVariant,
+        Feedback, FeedbackTone, SettingsInput, Switch, UiCloseButton, UiSelect, UiSelectEvent,
+        UiSelectOption, UiSelectState,
     },
-    i18n::t,
     icons::Icon,
+    Theme,
 };
 mod danger;
 mod overview;
@@ -101,6 +100,7 @@ pub struct ChannelSettings {
     page: Page,
     settings_index: bool,
     compact_layout: bool,
+    content_scroll: SettingsScroll,
     frame_visible: bool,
     confirmation: Option<ChannelDanger>,
     pending_focus: bool,
@@ -220,6 +220,7 @@ impl ChannelSettings {
             page: Page::Overview,
             settings_index: true,
             compact_layout: f32::from(window.viewport_size().width) < 800.,
+            content_scroll: SettingsScroll::default(),
             frame_visible: true,
             confirmation: None,
             pending_focus: f32::from(window.viewport_size().width) < 800.,
@@ -349,12 +350,16 @@ impl ChannelSettings {
             }
         } else if self.frame_visible && self.compact_layout && !self.settings_index {
             self.settings_index = true;
+            self.content_scroll = SettingsScroll::default();
             self.pending_target = Some(self.page_focus[self.page.index()].clone());
             self.pending_focus = false;
         } else {
             self.request = None;
             self.generation = self.generation.wrapping_add(1);
-            self.frame_visible = false;
+            self.pending_focus = false;
+            self.pending_target = None;
+            // The shell can retain the frame briefly for its exit. `cancel` still
+            // removes it immediately if its authorization or identity changes.
             cx.emit(ChannelSettingsEvent::Close);
         }
         cx.notify();

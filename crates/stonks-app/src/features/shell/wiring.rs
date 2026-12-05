@@ -290,6 +290,7 @@ impl ShellView {
                 let crop = cx.global::<file_picker::CropService>().0.clone();
                 crop.update(cx, |crop, cx| crop.reset(window, cx));
                 this.clear_account_settings(cx);
+                this.closing_settings = None;
                 this.update_details = None;
                 this.settings = None;
                 this.settings_sub = None;
@@ -349,6 +350,7 @@ impl ShellView {
             account_settings: None,
             account_settings_sub: None,
             account_settings_observe: None,
+            closing_settings: None,
             update_details: None,
             overlay_focus: None,
             overlay_container: cx.focus_handle(),
@@ -378,7 +380,7 @@ impl ShellView {
             selected_channel: None,
             _observe: observe,
             _preferences_observe: preferences_observe,
-            panel_entrance: 0,
+
             collapsed_groups: Default::default(),
             collapsed_channels: Default::default(),
             composer,

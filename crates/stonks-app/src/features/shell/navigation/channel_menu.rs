@@ -138,6 +138,7 @@ impl ShellView {
         self.message_panel
             .update(cx, |panel, cx| panel.reset(window, cx));
         self.drawer = None;
+        self.closing_settings = None;
         let settings = cx.new(|cx| {
             ChannelSettings::new(
                 channel,
@@ -179,7 +180,17 @@ impl ShellView {
                     }
                     ChannelSettingsEvent::Error(error) => this.shell_error = Some(error.clone()),
                     ChannelSettingsEvent::Close => {
-                        this.channel_settings = None;
+                        if let Some(settings) = this
+                            .channel_settings
+                            .take()
+                            .filter(|settings| settings.read(cx).is_settings_open())
+                        {
+                            this.closing_settings =
+                                Some(super::super::panels::SettingsOverlay::Channel(settings));
+                            if this.overlay_focus.is_none() {
+                                window.blur(cx);
+                            }
+                        }
                         this.channel_sub = None;
                         this.restore_overlay_focus(window, cx);
                     }

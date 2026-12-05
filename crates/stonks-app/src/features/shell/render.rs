@@ -43,10 +43,33 @@ impl Render for ShellView {
             }
             self.ensure_selection(cx);
         }
-        let rail_width = self.rail_width();
-        let (channel_width, member_width) = self.fitted_explorer_widths(viewport);
-        let wide_channels = !focused && channel_width > 0.;
+        let rail_slide = motion::slide(
+            "server-rail-slide",
+            !self.rail_hidden() && !focused,
+            window,
+            cx,
+        );
+        let rail_width = if focused { 0. } else { RAIL_WIDTH * rail_slide };
+        let (channel_width, members_with_channels) =
+            self.fitted_explorer_widths_for(viewport, true);
+        let (_, members_without_channels) = self.fitted_explorer_widths_for(viewport, false);
+        let channels_open = !focused && self.show_channels && channel_width > 0.;
+        let channel_slide = motion::slide("docked-channels-slide", channels_open, window, cx);
+        let visible_channel_width = if focused {
+            0.
+        } else {
+            channel_width * channel_slide
+        };
+        // Keep the sidebar content at its fitted width and share space with
+        // Members smoothly when the chat is too narrow for both preferred widths.
+        let member_width = members_without_channels
+            + (members_with_channels - members_without_channels) * channel_slide;
+        let docked_channels = channels_open || visible_channel_width > 0.;
         let wide_members = !focused && member_width > 0.;
+        let docked_members = wide_members && self.show_members && !self.home;
+        let drawer_members = focused && self.drawer == Some(Explorer::Members);
+        let member_slide = motion::slide("docked-members-slide", docked_members, window, cx);
+        let drawer_slide = motion::slide("drawer-members-slide", drawer_members, window, cx);
         // Clone the snapshot so listeners can borrow `cx` mutably below.
         let snapshot = self.session.read(cx).snapshot.clone();
         let snapshot = snapshot.as_ref();
@@ -86,21 +109,22 @@ impl Render for ShellView {
             .filter(|channel| !channel.is_voice());
 
         let deployment = self.session.read(cx).server.clone();
-        let preview = if focused {
+        let preview = if focused || rail_width > 0. {
             0.
         } else {
             self.rail_preview(window)
         };
-        let rail = (!focused && (!self.rail_hidden() || preview > 0.)).then(|| {
-            self.render_server_rail(
-                servers,
-                active_server,
-                snapshot,
-                deployment.as_ref(),
-                theme,
-                cx,
-            )
-        });
+        let rail =
+            (!focused && (!self.rail_hidden() || rail_width > 0. || preview > 0.)).then(|| {
+                self.render_server_rail(
+                    servers,
+                    active_server,
+                    snapshot,
+                    deployment.as_ref(),
+                    theme,
+                    cx,
+                )
+            });
         if rail.is_none() {
             self.images
                 .update(cx, |images, _| images.set_sources("rail", []));
@@ -115,7 +139,7 @@ impl Render for ShellView {
         } else {
             channel_width
         };
-        let docked = wide_channels || focused;
+        let docked = docked_channels || focused;
         if !focused {
             self.images
                 .update(cx, |images, _| images.set_sources("voice-dock", []));
@@ -175,13 +199,9 @@ impl Render for ShellView {
         self.timeline.update(cx, |timeline, cx| {
             timeline.set_insets(
                 (if focused { 0. } else { rail_width })
-                    + if self.show_channels && wide_channels {
-                        channel_width
-                    } else {
-                        0.
-                    }
-                    + if self.show_members && !self.home && wide_members {
-                        member_width
+                    + visible_channel_width
+                    + if wide_members {
+                        member_width * member_slide
                     } else {
                         0.
                     }
@@ -210,8 +230,8 @@ impl Render for ShellView {
         } else {
             member_width
         };
-        let members_panel = if (self.show_members && !self.home && wide_members)
-            || self.drawer == Some(Explorer::Members)
+        let members_panel = if (wide_members && !self.home && (docked_members || member_slide > 0.))
+            || (focused && !self.home && (drawer_members || drawer_slide > 0.))
         {
             Some(
                 self.render_members(
@@ -221,6 +241,7 @@ impl Render for ShellView {
                         .unwrap_or_default(),
                     &theme,
                     member_panel_width,
+                    window,
                     cx,
                 )
                 .into_any_element(),
@@ -292,6 +313,7 @@ impl Render for ShellView {
                 sidebar_footer,
                 bottom_inset,
                 theme,
+                window,
                 cx,
             )
         };
@@ -309,6 +331,8 @@ impl Render for ShellView {
         });
         let mut compact_body = if focused {
             let content = if let Some(settings) = &self.account_settings {
+                let phase =
+                    motion::settings_presence(settings.entity_id(), true, window, cx).progress;
                 if settings_home {
                     settings.update(cx, |settings, cx| {
                         settings.set_home_bottom_inset(bottom_inset, cx);
@@ -328,9 +352,11 @@ impl Render for ShellView {
                             cx,
                         ))
                     })
-                    .child(motion::account_settings(
+                    .child(motion::settings_surface(
                         div().relative().flex_1().min_h_0(),
-                        settings,
+                        settings.clone(),
+                        phase,
+                        false,
                     ))
             } else if let Some(chat) = pane.take() {
                 chat
@@ -461,11 +487,48 @@ impl Render for ShellView {
             .text_color(theme.text)
             .font_family(fonts::FAMILY)
             .child(self.account_pointer_activity(cx))
-            .when(!focused && !self.rail_hidden(), |root| {
-                root.children(rail.take())
+            .when(!focused && rail_width > 0., |root| {
+                root.child(
+                    div()
+                        .relative()
+                        .h_full()
+                        .w(px(rail_width))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .children(rail.take().map(|rail| {
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .w(px(RAIL_WIDTH))
+                                .h_full()
+                                .child(rail)
+                        })),
+                )
             })
-            .when(self.show_channels && wide_channels, |root| {
-                root.child(sidebar.take().unwrap())
+            .when(visible_channel_width > 0., |root| {
+                root.child(
+                    div()
+                        .relative()
+                        .h_full()
+                        .w(px(visible_channel_width))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .h_full()
+                                .w(px(channel_width))
+                                .flex()
+                                .flex_col()
+                                .child(sidebar.take().unwrap())
+                                .when(!channels_open, |sidebar| {
+                                    sidebar.child(div().absolute().inset_0().occlude())
+                                }),
+                        ),
+                )
             })
             .children(pane)
             .when(focused, |root| {
@@ -501,8 +564,27 @@ impl Render for ShellView {
                         .children(compact_overlay),
                 )
             })
-            .when(self.show_members && !self.home && wide_members, |root| {
-                root.child(members_panel.take().unwrap())
+            .when(wide_members && !self.home && member_slide > 0., |root| {
+                root.child(
+                    div()
+                        .relative()
+                        .h_full()
+                        .w(px(member_width * member_slide))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .children(members_panel.take().map(|panel| {
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .h_full()
+                                .w(px(member_width))
+                                .child(panel)
+                                .when(!docked_members, |panel| {
+                                    panel.child(div().absolute().inset_0().occlude())
+                                })
+                        })),
+                )
             })
             .children(floating_dock)
             .children(floating_error);
@@ -511,17 +593,18 @@ impl Render for ShellView {
                 root,
                 channel_width,
                 member_width,
-                wide_channels && self.show_channels,
-                wide_members && self.show_members && !self.home,
+                channels_open && channel_slide >= 1.,
+                docked_members && member_slide >= 1.,
+                rail_width,
                 &theme,
                 cx,
             );
         }
-        if !focused && self.rail_hidden() {
+        if !focused && self.rail_hidden() && rail_width == 0. {
             root = root.child(self.rail_edge(rail, preview, theme, cx));
         }
         let root = root.children(self.friends_overlay(theme, cx));
-        let root = self.render_overlays(root, members_panel, window, cx);
+        let root = self.render_overlays(root, members_panel, drawer_slide, window, cx);
         root.children(
             self.voice
                 .update(cx, |voice, cx| voice.soundboard_surface(window, cx)),

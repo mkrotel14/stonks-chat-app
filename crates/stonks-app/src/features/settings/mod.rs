@@ -1,7 +1,13 @@
 //! Authenticated client settings frame and page navigation.
 use super::voice::Voice;
 use crate::{
-    preferences::NativePreferences, runtime::spawn_core, session::Session, shared::images::Images,
+    preferences::NativePreferences,
+    runtime::spawn_core,
+    session::Session,
+    shared::{
+        images::Images,
+        settings_header::{self, SettingsScroll},
+    },
 };
 use account_pages::{
     AccountPage, AccountPageEvent, AccountPageKind, PrivacyChange, PrivacyPreferences,
@@ -127,7 +133,7 @@ pub(super) struct Settings {
     dialog_focus: FocusHandle,
     pending: Option<Destination>,
     wait: bool,
-    content_scroll: ScrollHandle,
+    content_scroll: SettingsScroll,
     home_bottom_inset: Pixels,
 }
 
@@ -165,7 +171,7 @@ impl Settings {
             dialog_focus: cx.focus_handle(),
             pending: None,
             wait: false,
-            content_scroll: ScrollHandle::new(),
+            content_scroll: SettingsScroll::default(),
             home_bottom_inset: px(0.),
         };
         settings.connect_account(cx);
@@ -390,7 +396,9 @@ impl Settings {
         }
         self.pending = None;
         self.wait = false;
-        self.account_page = None;
+        if !matches!(destination, Destination::Close) {
+            self.account_page = None;
+        }
         if !self.home && self.page == Page::Soundboard {
             self.voice
                 .update(cx, |voice, cx| voice.close_soundboard_settings(window, cx));
@@ -405,7 +413,7 @@ impl Settings {
             Destination::Page(page) => {
                 self.home = false;
                 self.page = page;
-                self.content_scroll = ScrollHandle::new();
+                self.content_scroll = SettingsScroll::default();
                 self.focus_frame(window, cx);
                 if page == Page::Soundboard {
                     self.voice
@@ -627,46 +635,27 @@ impl Render for Settings {
                 .into_any_element();
         }
         let (page, overlay) = self.render_page(window, cx);
-        let header = div()
-            .flex()
-            .min_w_0()
-            .text_color(theme.text)
-            .justify_between()
-            .items_start()
-            .gap(px(theme.space3))
+        let style = self.content_scroll.header(theme, compact, window, cx);
+        let header = style
+            .row()
+            .when(compact && !self.home && !self.from_shortcut, |header| {
+                header.child(
+                    settings_header::back_button("settings-back", theme).on_click(cx.listener(
+                        |this, _, window, cx| this.request(Destination::Home, window, cx),
+                    )),
+                )
+            })
             .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme.space1))
-                    .when(compact && !self.home && !self.from_shortcut, |copy| {
-                        copy.items_start().child(
-                            Button::new("settings-back", theme)
-                                .variant(ButtonVariant::Secondary)
-                                .label(t("common.settings"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.request(Destination::Home, window, cx);
-                                })),
-                        )
-                    })
+                style
+                    .heading()
                     .when(!compact, |copy| {
-                        copy.child(
-                            div()
-                                .text_size(px(theme.font_size_xs))
-                                .line_height(relative(SHELL_LINE_HEIGHT))
-                                .font_weight(FontWeight(750.))
-                                .text_color(theme.text_muted)
-                                .child(t("common.settings").to_uppercase()),
-                        )
+                        copy.children(style.eyebrow(
+                            t("common.settings").to_uppercase(),
+                            theme.font_size_xs,
+                            theme.font_size_xs * SHELL_LINE_HEIGHT,
+                        ))
                     })
-                    .child(
-                        div()
-                            .text_size(px(27.))
-                            .line_height(px(27. * theme.line_height_compact))
-                            .font_weight(FontWeight::BOLD)
-                            .child(t(self.page.key())),
-                    ),
+                    .child(style.title(div()).child(t(self.page.key()))),
             )
             .child(
                 UiCloseButton::new("settings-close", theme).on_click(cx.listener(
@@ -674,17 +663,11 @@ impl Render for Settings {
                 )),
             );
         let wait = self.wait && self.page_status(cx).0;
-        let content = div()
-            .id("settings-content")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.content_scroll)
+        let content = self
+            .content_scroll
+            .body("settings-content")
             .px(px(if compact { 16. } else { 36. }))
-            .pt(px(if compact { 16. } else { 28. }))
             .pb(px(if compact { 24. } else { 40. }))
-            .child(header)
             .when(wait, |content| {
                 content.child(
                     div()
@@ -692,7 +675,7 @@ impl Render for Settings {
                         .child(t("settings.unsaved.wait")),
                 )
             })
-            .child(div().mt(px(theme.space6)).child(page));
+            .child(div().pt(px(theme.space6)).child(page));
         let shadow = || {
             vec![BoxShadow {
                 color: theme.shadow_md.color.into(),
@@ -731,7 +714,16 @@ impl Render for Settings {
                     .child(self.render_navigation(theme, cx)),
             );
         }
-        frame = frame.child(content);
+        frame = frame.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(header)
+                .child(style.body_with_fade(content)),
+        );
         div()
             .absolute()
             .inset_0()

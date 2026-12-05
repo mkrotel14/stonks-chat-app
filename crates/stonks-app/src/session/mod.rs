@@ -12,8 +12,8 @@ use futures_util::StreamExt;
 use gpui_kit::*;
 use serde_json::Value;
 use stonks_core::connection::{
-    self, AppSnapshot, ClientChannel, ClientServer, ConnectionEvents, ConnectionManager,
-    ConnectionStatus, GatewayEvent,
+    self, AppSnapshot, ClientCategory, ClientChannel, ClientServer, ConnectionEvents,
+    ConnectionManager, ConnectionStatus, GatewayEvent,
 };
 use stonks_core::http::HttpPolicy;
 use stonks_core::server::ServerSelection;
@@ -385,17 +385,7 @@ impl Session {
                 }
                 voice::apply_created_server(snapshot, &event.data);
             }
-            "ServerUpdate" => {
-                if let (Some(id), Ok(channels)) = (
-                    event.data["id"].as_str(),
-                    serde_json::from_value::<Vec<String>>(event.data["data"]["channels"].clone()),
-                ) {
-                    if let Some(server) = snapshot.servers.iter_mut().find(|server| server.id == id)
-                    {
-                        server.channels = channels;
-                    }
-                }
-            }
+            "ServerUpdate" => apply_server_update(snapshot, &event.data),
             "ServerDelete" => {
                 if let Some(id) = event.data.get("id").and_then(Value::as_str) {
                     snapshot.servers.retain(|server| server.id != id);
@@ -425,6 +415,81 @@ impl Session {
             }
             _ => {}
         }
+    }
+}
+
+fn apply_server_update(snapshot: &mut AppSnapshot, event: &Value) {
+    let Some(id) = event["id"].as_str() else {
+        return;
+    };
+    let Some(server) = snapshot.servers.iter_mut().find(|server| server.id == id) else {
+        return;
+    };
+    let data = &event["data"];
+    if let Ok(channels) = serde_json::from_value::<Vec<String>>(data["channels"].clone()) {
+        server.channels = channels;
+    }
+    if let Ok(categories) =
+        serde_json::from_value::<Vec<ClientCategory>>(data["categories"].clone())
+    {
+        server.categories = categories;
+    } else if event["clear"].as_array().is_some_and(|fields| {
+        fields
+            .iter()
+            .any(|field| matches!(field.as_str(), Some("Categories" | "categories")))
+    }) {
+        server.categories.clear();
+    }
+}
+
+#[cfg(test)]
+mod server_update_tests {
+    use super::Session;
+    use serde_json::json;
+    use std::sync::Arc;
+    use stonks_core::{
+        connection::{AppSnapshot, GatewayEvent},
+        http::HttpPolicy,
+    };
+
+    #[test]
+    fn live_category_updates_are_authoritative_and_scoped_to_the_target_server() {
+        let mut session = Session::new(Arc::new(HttpPolicy::default()));
+        session.snapshot = Some(AppSnapshot {
+            current_user: serde_json::from_value(json!({"_id":"me","username":"me"})).unwrap(),
+            servers: serde_json::from_value(json!([
+                {"_id":"target","name":"Target","owner":"me","channels":["existing"],"categories":[{"id":"old","title":"Old"}]},
+                {"_id":"other","name":"Other","owner":"me","categories":[{"id":"unrelated","title":"Unrelated"}]}
+            ])).unwrap(),
+            users: vec![],
+            channels: vec![],
+            members: vec![],
+            unreads: vec![],
+            voice_states: vec![],
+        });
+        for data in [
+            json!({"id":"target","data":{"categories":[{"id":"new","title":"New","channels":[]}]}}),
+            json!({"id":"target","data":{"channels":["existing","next"]}}),
+            json!({"id":"target","data":{"categories":"invalid"}}),
+        ] {
+            session.apply_gateway_event(&GatewayEvent {
+                event_type: "ServerUpdate".into(),
+                data,
+            });
+        }
+        let servers = &session.snapshot.as_ref().unwrap().servers;
+        assert_eq!(servers[0].channels, ["existing", "next"]);
+        assert_eq!(servers[0].categories.len(), 1);
+        assert_eq!(servers[0].categories[0].id, "new");
+        assert!(servers[0].categories[0].channels.is_empty());
+        assert_eq!(servers[1].categories[0].id, "unrelated");
+        session.apply_gateway_event(&GatewayEvent {
+            event_type: "ServerUpdate".into(),
+            data: json!({"id":"target","data":{},"clear":["Categories"]}),
+        });
+        assert!(session.snapshot.as_ref().unwrap().servers[0]
+            .categories
+            .is_empty());
     }
 }
 

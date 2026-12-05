@@ -2,7 +2,7 @@
 use crate::{
     connection::ClientServer,
     error::{CommandError, ErrorCode},
-    http::{HttpPolicy, RequestClass, MAX_JSON_RESPONSE_BYTES},
+    http::{AuthenticatedContext, HttpPolicy, RequestClass, MAX_JSON_RESPONSE_BYTES},
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -90,6 +90,16 @@ async fn request(
             "Log in again to access server settings.",
         )
     })?;
+    request_in_context(policy, &context, method, path, body).await
+}
+
+async fn request_in_context(
+    policy: &HttpPolicy,
+    context: &AuthenticatedContext,
+    method: Method,
+    path: &[&str],
+    body: Option<Value>,
+) -> Result<Option<Value>, CommandError> {
     let mut url = Url::parse(&context.server.endpoints.api).map_err(|_| {
         error(
             ErrorCode::NotConfigured,
@@ -109,7 +119,7 @@ async fn request(
     }
     policy
         .execute_authenticated(
-            &context,
+            context,
             request,
             RequestClass::Standard,
             MAX_JSON_RESPONSE_BYTES,
