@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use super::music::{MediaMode, MusicSnapshot};
 
@@ -11,7 +11,7 @@ use livekit::{
         video_stream::native::NativeVideoStream,
     },
 };
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 /// Latest decoded video frame. Pixels are tightly packed RGBA8, top row first.
 #[derive(Debug, Clone)]
@@ -60,6 +60,39 @@ fn subscription_update(wanted: bool, desired: bool, attached: bool) -> Option<bo
     (wanted != desired || (!wanted && attached)).then_some(wanted)
 }
 
+const VIDEO_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(1200),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+];
+
+struct Recovery {
+    sid: TrackSid,
+    attempts: usize,
+    next: Option<Instant>,
+}
+
+impl Recovery {
+    fn new(sid: TrackSid, now: Instant) -> Self {
+        Self {
+            sid,
+            attempts: 0,
+            next: Some(now + VIDEO_RETRY_DELAYS[0]),
+        }
+    }
+
+    fn retry(&mut self, now: Instant) -> Option<usize> {
+        if self.next? > now {
+            return None;
+        }
+        self.attempts += 1;
+        self.next = VIDEO_RETRY_DELAYS
+            .get(self.attempts)
+            .map(|delay| now + *delay);
+        Some(self.attempts)
+    }
+}
+
 pub(super) struct Viewing {
     pub target: Option<String>,
     state: FrameSender,
@@ -68,6 +101,7 @@ pub(super) struct Viewing {
     pub(super) module_installed: bool,
     item: Option<String>,
     task: Option<(TrackSid, JoinHandle<()>)>,
+    recovery: Option<Recovery>,
 }
 
 impl Viewing {
@@ -80,6 +114,7 @@ impl Viewing {
             module_installed: false,
             item: None,
             task: None,
+            recovery: None,
         }
     }
 
@@ -101,6 +136,24 @@ impl Viewing {
         self.reconcile(room, connected).await;
     }
 
+    pub(super) fn select(&mut self, target: Option<String>) {
+        self.target = target;
+        self.recovery = None;
+    }
+
+    pub(super) fn retry_at(&self) -> Option<Instant> {
+        if self.state.borrow().is_some() {
+            return None;
+        }
+        self.recovery.as_ref()?.next
+    }
+
+    pub(super) async fn recover(&mut self, room: &Room, connected: bool) {
+        if self.retry_at().is_some_and(|at| at <= Instant::now()) {
+            self.reconcile_inner(room, connected, None, true).await;
+        }
+    }
+
     pub async fn reconcile(&mut self, room: &Room, connected: bool) {
         self.reconcile_published(room, connected, None).await;
     }
@@ -111,10 +164,24 @@ impl Viewing {
         connected: bool,
         published: Option<&TrackSid>,
     ) {
+        self.reconcile_inner(room, connected, published, false)
+            .await;
+    }
+
+    async fn reconcile_inner(
+        &mut self,
+        room: &Room,
+        connected: bool,
+        published: Option<&TrackSid>,
+        retry: bool,
+    ) {
         let connected = connected && (!self.playback || self.module_installed);
         let mut next = None;
+        let mut recovering = None;
         let local = room.local_participant();
-        let can_subscribe = !self.playback || local.permission().is_some_and(|p| p.can_subscribe);
+        let can_subscribe = local
+            .permission()
+            .map_or(!self.playback, |p| p.can_subscribe);
         for participant in room.remote_participants().into_values() {
             let id = participant.identity().to_string();
             let publications = participant.track_publications();
@@ -131,6 +198,7 @@ impl Viewing {
                                 !self.playback
                                     || playback_item(p.source(), &p.name()) == self.item.as_deref()
                             })
+                            .filter(|p| p.is_allowed())
                             .map(|p| (p.is_muted(), p.sid())),
                     )
                 } else {
@@ -142,22 +210,62 @@ impl Viewing {
                     .as_ref()
                     .is_some_and(|(_, selected)| selected == &sid);
                 let track = p.track();
+                if wanted && p.is_allowed() && !p.is_muted() {
+                    let now = Instant::now();
+                    let mut recovery = self
+                        .recovery
+                        .take()
+                        .filter(|r| r.sid == sid)
+                        .unwrap_or_else(|| Recovery::new(sid.clone(), now));
+                    let frame_arrived =
+                        self.state.borrow().as_ref().is_some_and(|frame| {
+                            frame.track_sid == sid.as_str() && track.is_some()
+                        });
+                    if frame_arrived {
+                        recovery = Recovery::new(sid.clone(), now);
+                    }
+                    let attempt = if retry && !frame_arrived {
+                        recovery.retry(now)
+                    } else {
+                        None
+                    };
+                    recovering = Some(recovery);
+                    if let Some(attempt) = attempt {
+                        let issue = if track.is_some() {
+                            "no_first_frame"
+                        } else {
+                            "not_attached"
+                        };
+                        super::diagnostics::record(format_args!(
+                            "video.subscription_retry source={:?} reason={issue} attempt={attempt}",
+                            self.source,
+                        ));
+                        // Ask the SFU for a fresh track and keyframe; do not
+                        // attach a sink to the old track we just discarded.
+                        p.set_subscribed(false);
+                        p.set_subscribed(true);
+                        continue;
+                    }
+                }
                 // On TrackPublished the signaling callback is wired. Reassert
                 // intent if an earlier scan raced ahead of that callback.
-                if wanted && track.is_none() && published == Some(&sid) {
+                if wanted && p.is_allowed() && track.is_none() && published == Some(&sid) {
                     p.set_subscribed(true);
                 } else if let Some(subscribed) =
                     subscription_update(wanted, p.is_desired(), track.is_some())
                 {
-                    p.set_subscribed(subscribed);
+                    if !subscribed || p.is_allowed() {
+                        p.set_subscribed(subscribed);
+                    }
                 }
-                if wanted && !p.is_muted() {
+                if wanted && p.is_allowed() && !p.is_muted() {
                     if let Some(RemoteTrack::Video(track)) = track {
                         next = Some((id.clone(), sid, track.rtc_track()));
                     }
                 }
             }
         }
+        self.recovery = recovering;
         let local_id = local.identity().to_string();
         if self.playback && connected && self.target.as_deref() == Some(local_id.as_str()) {
             // LiveKit never subscribes a participant to its own publications.
@@ -271,6 +379,46 @@ impl Drop for Viewing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_first_frame_recovery_is_bounded_and_rate_limited() {
+        let now = Instant::now();
+        let sid = TrackSid::try_from("TR_retry".to_owned()).unwrap();
+        let mut recovery = Recovery::new(sid, now);
+        assert_eq!(recovery.retry(now), None);
+        let mut clock = now;
+        for (attempt, delay) in VIDEO_RETRY_DELAYS.into_iter().enumerate() {
+            assert_eq!(recovery.next, Some(clock + delay));
+            clock += delay;
+            assert_eq!(recovery.retry(clock), Some(attempt + 1));
+            assert_eq!(recovery.retry(clock), None);
+        }
+        assert_eq!(recovery.next, None);
+        assert_eq!(recovery.retry(clock + Duration::from_secs(30)), None);
+    }
+
+    #[test]
+    fn delivered_frame_and_closed_view_disarm_subscription_recovery() {
+        let (send, _receive) = watch::channel(None);
+        let mut view = Viewing::new(send, TrackSource::Screenshare);
+        let sid = TrackSid::try_from("TR_retry".to_owned()).unwrap();
+        let now = Instant::now();
+        view.select(Some("peer".into()));
+        view.recovery = Some(Recovery::new(sid.clone(), now));
+        assert_eq!(view.retry_at(), Some(now + VIDEO_RETRY_DELAYS[0]));
+        view.state.send_replace(Some(Arc::new(VideoFrame {
+            participant_id: "peer".into(),
+            track_sid: sid.to_string(),
+            width: 2,
+            height: 2,
+            rotation_degrees: 0,
+            rgba: vec![0; 16].into(),
+        })));
+        assert_eq!(view.retry_at(), None);
+        view.select(None);
+        view.state.send_replace(None);
+        assert_eq!(view.retry_at(), None);
+    }
 
     #[test]
     fn playback_is_distinct_from_camera_and_screen_and_follows_current_item() {

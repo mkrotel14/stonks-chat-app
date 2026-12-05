@@ -267,14 +267,27 @@ async fn capture(
         };
         tokio::pin!(pump);
         let pipe = pipe.as_mut().ok_or(Error::Capture)?;
-        push(&source, first);
+        let mut latest = VideoFrame::new(VideoRotation::VideoRotation0, first);
+        push(&source, &latest);
+        // Some portals only produce a new buffer when the screen changes.
+        // Feed a quiet share periodically so a late subscriber can get a keyframe.
+        let refresh = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(refresh);
         loop {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break Ok(()),
                 _ = closed.next() => break Err(Error::PortalClosed),
                 result = &mut pump => break result,
-                frame = pipe.frame() => push(&source, frame?),
+                frame = pipe.frame() => {
+                    latest = VideoFrame::new(VideoRotation::VideoRotation0, frame?);
+                    push(&source, &latest);
+                    refresh.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+                }
+                _ = &mut refresh => {
+                    push(&source, &latest);
+                    refresh.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+                }
             }
         }
     }
@@ -310,10 +323,10 @@ async fn unpublish_sid(participant: &LocalParticipant, sid: &TrackSid) -> Result
     Ok(())
 }
 
-fn push(source: &NativeVideoSource, frame: I420Buffer) {
+fn push(source: &NativeVideoSource, frame: &VideoFrame<I420Buffer>) {
     // The WebRTC adapter may drop a frame (including with no sinks yet or
     // for rate adaptation). This is not a failure of the capture pipeline.
-    let _ = source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, frame));
+    let _ = source.capture_frame(frame);
 }
 
 fn portal_error(error: ashpd::Error) -> Error {
@@ -578,7 +591,39 @@ mod tests {
             VideoRotation::VideoRotation0,
             I420Buffer::new_black(1280, 720)
         )));
-        let (): () = push(&source, I420Buffer::new_black(1280, 720));
+        let frame = VideoFrame::new(
+            VideoRotation::VideoRotation0,
+            I420Buffer::new_black(1280, 720),
+        );
+        let (): () = push(&source, &frame);
+    }
+
+    #[tokio::test]
+    async fn quiet_screen_can_send_its_retained_frame_to_a_late_sink() {
+        use livekit::webrtc::video_stream::native::NativeVideoStream;
+        let source = NativeVideoSource::new(
+            VideoResolution {
+                width: 16,
+                height: 16,
+            },
+            true,
+        );
+        let track = LocalVideoTrack::create_video_track(
+            "quiet-share",
+            RtcVideoSource::Native(source.clone()),
+        );
+        let mut pixels = I420Buffer::new_black(16, 16);
+        pixels.data_mut().0.fill(73);
+        let still = VideoFrame::new(VideoRotation::VideoRotation0, pixels);
+        push(&source, &still); // No viewer at the time of the original frame.
+        let mut late = NativeVideoStream::new(track.rtc_track());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        push(&source, &still);
+        let frame = tokio::time::timeout(Duration::from_secs(2), late.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.buffer.to_i420().data().0[0], 73);
     }
 
     #[tokio::test]

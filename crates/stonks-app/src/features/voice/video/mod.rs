@@ -16,6 +16,7 @@ pub(super) struct View {
     kind: Kind,
     feed: viewer::FrameFeed,
     audio_present: watch::Sender<bool>,
+    retry: mpsc::Receiver<()>,
 }
 
 pub(super) struct OpenViewer {
@@ -72,10 +73,14 @@ impl Voice {
                 },
             )
         });
+        let (retry_view, retry) = mpsc::channel(1);
         let opened = viewer::open(
             name.to_owned().into(),
             display,
             audio,
+            move || {
+                let _ = retry_view.try_send(());
+            },
             move |cx| {
                 let _ = voice.update(cx, |voice, cx| {
                     if voice
@@ -110,6 +115,7 @@ impl Voice {
                 kind,
                 feed,
                 audio_present,
+                retry,
             });
         }
     }
@@ -156,8 +162,16 @@ pub(super) async fn run(room: &VoiceSession, mut commands: mpsc::UnboundedReceiv
                     select(room, request.kind, None).await;
                 }
             }
-            _ = async { if let Some(viewer) = &active { viewer.feed.closed().await } }, if active.is_some() => {
-                if let Some(viewer) = active.take() { select(room, viewer.kind, None).await; }
+            retry = async {
+                let View { feed, retry, .. } = active.as_mut().unwrap();
+                tokio::select! { biased; _ = feed.closed() => false, retry = retry.recv() => retry.is_some() }
+            }, if active.is_some() => {
+                if retry {
+                    let view = active.as_ref().unwrap();
+                    let _ = select(room, view.kind, Some(view.participant.clone())).await;
+                } else if let Some(view) = active.take() {
+                    select(room, view.kind, None).await;
+                }
             }
             changed = audio.changed() => {
                 if changed.is_err() { break; }
@@ -257,6 +271,7 @@ mod tests {
             kind: Kind::Camera,
             feed,
             audio_present: tokio::sync::watch::channel(false).0,
+            retry: tokio::sync::mpsc::channel(1).1,
         };
         let frame = std::sync::Arc::new(VideoFrame {
             participant_id: "peer".into(),
@@ -285,6 +300,7 @@ mod tests {
             kind: Kind::Screen,
             feed,
             audio_present: tokio::sync::watch::channel(false).0,
+            retry: tokio::sync::mpsc::channel(1).1,
         };
         let (producer, mut frames) = tokio::sync::watch::channel(None);
         producer.send_replace(Some(std::sync::Arc::new(VideoFrame {
@@ -315,6 +331,7 @@ mod tests {
             kind: Kind::Screen,
             feed,
             audio_present,
+            retry: tokio::sync::mpsc::channel(1).1,
         };
         for (publisher, expected) in [(Some("other"), false), (Some("peer"), true), (None, false)] {
             update_audio(&view, publisher);

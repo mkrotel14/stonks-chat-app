@@ -172,6 +172,8 @@ pub(super) async fn run(
             listening_gains,
         ));
         loop {
+            let video_retry_at = [screen.viewing.retry_at(), camera.viewing.retry_at(), media_view.retry_at()]
+                .into_iter().flatten().min();
             tokio::select! {
                 biased;
                 _ = &mut scope_end => break Err(cancelled),
@@ -214,8 +216,8 @@ pub(super) async fn run(
                         Some(camera::Command::Stop(reply)) => camera.stop(Some(reply)),
                         Some(camera::Command::View(target, reply)) if !reply.is_closed() => {
                             let connected = state.phase == VoicePhase::Connected;
-                            if connected || target.is_none() {
-                                camera.viewing.target = target;
+                            if connected || state.phase == VoicePhase::Reconnecting || target.is_none() {
+                                camera.viewing.select(target);
                                 camera.viewing.reconcile(&room, connected).await;
                                 let _ = reply.send(Ok(()));
                             } else {
@@ -238,8 +240,8 @@ pub(super) async fn run(
                         }
                         Some(screen::Command::Stop(reply)) => screen.sharing.stop(Some(reply)),
                         Some(screen::Command::View(target, reply)) if !reply.is_closed() => {
-                            if state.phase == VoicePhase::Connected || target.is_none() {
-                                screen.viewing.target = target;
+                            if matches!(state.phase, VoicePhase::Connected | VoicePhase::Reconnecting) || target.is_none() {
+                                screen.viewing.select(target);
                                 playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
                                 screen.viewing.reconcile(&room, state.phase == VoicePhase::Connected).await;
                                 let _ = reply.send(Ok(()));
@@ -388,7 +390,10 @@ pub(super) async fn run(
                                     away_note::resync(&room, &state, &local_id).await;
                                 }
                             }
-                            media_view.reconcile(&room, state.phase == VoicePhase::Connected).await;
+                            let connected = state.phase == VoicePhase::Connected;
+                            screen.viewing.reconcile(&room, connected).await;
+                            camera.viewing.reconcile(&room, connected).await;
+                            media_view.reconcile(&room, connected).await;
                             screen.sharing.check_grant(permission.as_ref());
                             if !camera::allows_camera(permission.as_ref()) { camera.stop(None); }
                             if !grant_allows_microphone(permission.as_ref()) {
@@ -419,6 +424,17 @@ pub(super) async fn run(
                             camera.viewing.reconcile_published(&room, connected, Some(&sid)).await;
                             media_view.reconcile_published(&room, connected, Some(&sid)).await;
                         }
+                        Some(RoomEvent::TrackSubscriptionFailed { participant, track_sid, .. }) => {
+                            if let Some(publication) = participant.get_track_publication(&track_sid) {
+                                if publication.kind() == TrackKind::Video {
+                                    super::diagnostics::record(format_args!("video.subscription_failed source={:?}", publication.source()));
+                                    let connected = state.phase == VoicePhase::Connected;
+                                    screen.viewing.reconcile(&room, connected).await;
+                                    camera.viewing.reconcile(&room, connected).await;
+                                    media_view.reconcile(&room, connected).await;
+                                }
+                            }
+                        }
                         Some(RoomEvent::TrackSubscribed { publication, .. }
                             | RoomEvent::TrackUnsubscribed { publication, .. }
                             | RoomEvent::TrackUnpublished { publication, .. }) => {
@@ -443,6 +459,12 @@ pub(super) async fn run(
                         }
                         _ => {}
                     }
+                }
+                _ = async { tokio::time::sleep_until(video_retry_at.unwrap()).await }, if video_retry_at.is_some() => {
+                    let connected = state.phase == VoicePhase::Connected;
+                    screen.viewing.recover(&room, connected).await;
+                    camera.viewing.recover(&room, connected).await;
+                    media_view.recover(&room, connected).await;
                 }
                 result = read_capture(&mut capture) => {
                     let failure = match (result, capture.as_mut()) {

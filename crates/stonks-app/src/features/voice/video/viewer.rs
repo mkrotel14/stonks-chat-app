@@ -171,6 +171,7 @@ pub(super) fn open(
     title: SharedString,
     display_id: Option<DisplayId>,
     audio: Option<AudioControls>,
+    retry: impl Fn() + 'static,
     on_close: impl FnOnce(&mut App) + 'static,
     cx: &mut App,
 ) -> gpui_kit::Result<(AnyWindowHandle, FrameFeed)> {
@@ -193,12 +194,13 @@ pub(super) fn open(
             ..Default::default()
         },
         cx,
-        move |window, cx| cx.new(|cx| Viewer::new(title, rx, audio, on_close, window, cx)),
+        move |window, cx| cx.new(|cx| Viewer::new(title, rx, audio, retry, on_close, window, cx)),
     )?;
     Ok((handle, feed))
 }
 
 const CHROME_TIMEOUT: Duration = Duration::from_millis(2600);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct Viewer {
     title: SharedString,
@@ -206,6 +208,9 @@ struct Viewer {
     focus: FocusHandle,
     rail_focus: FocusHandle,
     frame: Option<Arc<RenderImage>>,
+    retry: Box<dyn Fn()>,
+    waiting_since: Instant,
+    offer_retry: bool,
     last_activity: Instant,
     chrome_visible: bool,
     _frames: Task<()>,
@@ -218,6 +223,7 @@ impl Viewer {
         title: SharedString,
         mut rx: watch::Receiver<Option<Arc<RenderImage>>>,
         audio: Option<AudioControls>,
+        retry: impl Fn() + 'static,
         on_close: impl FnOnce(&mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -231,6 +237,10 @@ impl Viewer {
                 if cx
                     .update(|window, cx| {
                         this.update(cx, |viewer, cx| {
+                            if frame.is_some() || viewer.frame.is_some() {
+                                viewer.waiting_since = Instant::now();
+                                viewer.offer_retry = false;
+                            }
                             if let Some(old) = std::mem::replace(&mut viewer.frame, frame) {
                                 let _ = window.drop_image(old);
                             }
@@ -253,6 +263,13 @@ impl Viewer {
             if cx
                 .update(|window, cx| {
                     this.update(cx, |viewer, cx| {
+                        if viewer.frame.is_none()
+                            && !viewer.offer_retry
+                            && viewer.waiting_since.elapsed() >= FIRST_FRAME_TIMEOUT
+                        {
+                            viewer.offer_retry = true;
+                            cx.notify();
+                        }
                         if viewer.chrome_visible
                             && viewer.frame.is_some()
                             && viewer.last_activity.elapsed() >= CHROME_TIMEOUT
@@ -276,6 +293,9 @@ impl Viewer {
             focus,
             rail_focus: cx.focus_handle(),
             frame: None,
+            retry: Box::new(retry),
+            waiting_since: Instant::now(),
+            offer_retry: false,
             last_activity: Instant::now(),
             chrome_visible: true,
             _frames: frames,
@@ -357,7 +377,30 @@ impl Render for Viewer {
                                 .text_sm()
                                 .px(px(11.))
                                 .py(px(8.))
-                                .child("Waiting for the native video stream…"),
+                                .max_w(px(320.))
+                                .mx(px(12.))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(t(if self.offer_retry {
+                                    "voice.noNativeVideoFrames"
+                                } else {
+                                    "voice.connectingNativeVideo"
+                                }))
+                                .when(self.offer_retry, |status| {
+                                    status.child(
+                                        Button::new("screen-viewer-retry", theme)
+                                            .variant(ButtonVariant::Secondary)
+                                            .label(t("common.retry"))
+                                            .on_click(cx.listener(|viewer, _, _, cx| {
+                                                (viewer.retry)();
+                                                viewer.waiting_since = Instant::now();
+                                                viewer.offer_retry = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         )
                     }),
             )

@@ -214,6 +214,8 @@
   "voice.sharedVideoPlayer": "Shared video player",
   "voice.popOutVideo": "Pop out video",
   "voice.waitingSharedVideo": "Waiting for shared video…",
+  "voice.connectingNativeVideo": "Connecting to the video stream…",
+  "voice.noNativeVideoFrames": "No video received. Check that the other person is still sharing, then try again.",
   "voice.sharedMusicUnavailable": "Music is being shared",
   "voice.sharedVideoUnavailable": "Video is being shared",
   "voice.sharedMediaRequiresModule": "Install Shared Media to play it on this device.",

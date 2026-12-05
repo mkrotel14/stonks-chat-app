@@ -1,4 +1,5 @@
 mod video_decode;
+mod video_monitor;
 
 use super::{
     protocol::{queue_is_bounded, MusicPacket, MusicQueueItem, MusicSnapshot},
@@ -225,58 +226,23 @@ fn local_pcm(pcm: &[i16], gain: f32) -> Vec<u8> {
         .collect()
 }
 
-// A slow local PipeWire write must not stall the picture or remote listeners.
-// The worker owns the process: dropping it on a seek or stop also drops any
-// unsent audio and kills pw-cat, which may already have buffered old samples.
-#[cfg(target_os = "linux")]
-struct VideoLocalOutput {
-    sender: mpsc::Sender<Vec<u8>>,
-    worker: JoinSet<()>,
-    reported_full: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl VideoLocalOutput {
-    fn open(device: &str) -> Option<Self> {
-        let mut child = open_local_output(device, "50ms")?;
-        let mut stdin = child.stdin.take()?;
-        let (sender, mut incoming) = mpsc::channel::<Vec<u8>>(6);
-        let mut worker = JoinSet::new();
-        worker.spawn(async move {
-            while let Some(frame) = incoming.recv().await {
-                if stdin.write_all(&frame).await.is_err() {
-                    return;
-                }
-            }
-            // Let pw-cat play the tail on a normal EOF.
-            drop(stdin);
-            let _ = child.wait().await;
-        });
-        Some(Self {
-            sender,
-            worker,
-            reported_full: false,
-        })
-    }
-
-    fn write(&mut self, pcm: &[i16], gain: f32) {
-        match self.sender.try_reserve() {
-            Ok(permit) => permit.send(local_pcm(pcm, gain)),
-            Err(mpsc::error::TrySendError::Full(_)) if !self.reported_full => {
-                self.reported_full = true;
-                crate::voice::diagnostics::record(format_args!("playback.video_local_output_full"));
-            }
-            Err(_) => {}
-        }
-    }
-
-    async fn finish(self) {
-        let Self {
-            sender, mut worker, ..
-        } = self;
-        drop(sender);
-        let _ = tokio::time::timeout(Duration::from_millis(250), worker.join_next()).await;
-    }
+#[cfg(target_os = "windows")]
+async fn open_windows_output(
+    output_device: String,
+) -> Option<(rodio::MixerDeviceSink, rodio::Player)> {
+    tokio::task::spawn_blocking(move || {
+        let device = crate::voice::devices::select(&output_device, false)?;
+        let mut sink = rodio::DeviceSinkBuilder::from_device(device)
+            .ok()?
+            .open_stream()
+            .ok()?;
+        sink.log_on_drop(false);
+        let player = rodio::Player::connect_new(sink.mixer());
+        Some((sink, player))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn finish_video_audio(pcm: &mpsc::Sender<MusicPcmCommand>) {
@@ -501,19 +467,11 @@ async fn run_host(worker: HostWorker) {
         .then(|| open_local_output(&output_device, "20ms"))
         .flatten();
     #[cfg(target_os = "windows")]
-    let mut local_output = tokio::task::spawn_blocking(move || {
-        let device = crate::voice::devices::select(&output_device, false)?;
-        let mut sink = rodio::DeviceSinkBuilder::from_device(device)
-            .ok()?
-            .open_stream()
-            .ok()?;
-        sink.log_on_drop(false);
-        let player = rodio::Player::connect_new(sink.mixer());
-        Some((sink, player))
-    })
-    .await
-    .ok()
-    .flatten();
+    let mut local_output = if mode == MediaMode::Music {
+        open_windows_output(output_device.clone()).await
+    } else {
+        None
+    };
     loop {
         // A track can finish (or fail during URL resolution) at the same moment
         // another participant adds to the queue. Drain those reliable commands
@@ -1076,7 +1034,6 @@ async fn run_host(worker: HostWorker) {
                 video_timeline,
             ));
             let mut decoder: Option<PlaybackDecoder> = None;
-            #[cfg(target_os = "linux")]
             let mut video_output = None;
             let mut last_state_second = elapsed_samples / 48_000;
             let mut retrying = false;
@@ -1168,10 +1125,9 @@ async fn run_host(worker: HostWorker) {
                                 retries = 0;
                                 base.playback_epoch = base.playback_epoch.saturating_add(1);
                                 let _ = pcm_sender.send(MusicPcmCommand::Flush).await;
+                                drop(video_output.take());
                                 #[cfg(target_os = "linux")]
-                                if is_video {
-                                    drop(video_output.take());
-                                } else {
+                                if !is_video {
                                     if let Some(mut output) = local_output.take() {
                                         let _ = output.kill().await;
                                     }
@@ -1198,7 +1154,6 @@ async fn run_host(worker: HostWorker) {
                             Some(MusicCommand::Pause) => {
                                 paused = true;
                                 if is_video {
-                                    #[cfg(target_os = "linux")]
                                     drop(video_output.take());
                                     let _ = pcm_sender.send(MusicPcmCommand::Flush).await;
                                 }
@@ -1213,7 +1168,6 @@ async fn run_host(worker: HostWorker) {
                         }
                         if stop_decoder {
                             if is_video && !paused && !seek_restart {
-                                #[cfg(target_os = "linux")]
                                 drop(video_output.take());
                                 let _ = pcm_sender.send(MusicPcmCommand::Flush).await;
                             }
@@ -1245,9 +1199,10 @@ async fn run_host(worker: HostWorker) {
                             break 'track;
                         };
                         decoder = Some(started);
-                        #[cfg(target_os = "linux")]
                         if is_video {
-                            video_output = VideoLocalOutput::open(&output_device);
+                            video_output = Some(video_monitor::Monitor::start(
+                                output_device.clone(), output_volume, local_gain.clone(), voice.clone(),
+                            ));
                         }
                     }
                     decoded = async { decoder.as_mut().unwrap().read(&mut bytes[filled..]).await }, if decoder.is_some() => {
@@ -1338,35 +1293,34 @@ async fn run_host(worker: HostWorker) {
                             }
                         }
                         if pcm_len > 0 {
-                        let pcm = bytes[..pcm_len].as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect::<Vec<_>>();
-                        let command = if is_video { MusicPcmCommand::VideoSamples(pcm.clone()) } else { MusicPcmCommand::Samples(pcm.clone()) };
-                        if pcm_sender.send(command).await.is_err() { break; }
-                        if !is_video {
-                            elapsed_samples = elapsed_samples.saturating_add(pcm.len() as u64);
-                        }
-                        let gain = if voice.as_ref().is_some_and(|voice| { let state = voice.borrow(); state.deafened || state.phase != VoicePhase::Connected }) {
-                            0.0
-                        } else {
-                            f32::from(local_gain.load(Ordering::Relaxed)) * f32::from(output_volume) / 10_000.0
-                        };
-                        #[cfg(target_os = "linux")]
-                        if let Some(output) = &mut video_output {
-                            output.write(&pcm, gain);
-                        } else if let Some(stdin) = local_output.as_mut().and_then(|output| output.stdin.as_mut()) {
-                            let _ = tokio::time::timeout(Duration::from_millis(100), stdin.write_all(&local_pcm(&pcm, gain))).await;
-                        }
-
-                        #[cfg(target_os = "windows")]
-                        if let Some((_, player)) = &local_output {
-                            player.set_volume(gain);
-                            if player.len() < 8 {
-                                player.append(rodio::buffer::SamplesBuffer::new(
-                                    std::num::NonZeroU16::MIN,
-                                    std::num::NonZeroU32::new(48_000).unwrap(),
-                                    pcm.into_iter().map(|sample| f32::from(sample) / 32768.0).collect::<Vec<_>>(),
-                                ));
+                            let pcm = bytes[..pcm_len].as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect::<Vec<_>>();
+                            let command = if is_video { MusicPcmCommand::VideoSamples(pcm.clone()) } else { MusicPcmCommand::Samples(pcm.clone()) };
+                            if pcm_sender.send(command).await.is_err() { break; }
+                            if let Some(output) = &mut video_output {
+                                output.push(pcm);
+                            } else if !is_video {
+                                elapsed_samples = elapsed_samples.saturating_add(pcm.len() as u64);
+                                let gain = if voice.as_ref().is_some_and(|voice| { let state = voice.borrow(); state.deafened || state.phase != VoicePhase::Connected }) {
+                                    0.0
+                                } else {
+                                    f32::from(local_gain.load(Ordering::Relaxed)) * f32::from(output_volume) / 10_000.0
+                                };
+                                #[cfg(target_os = "linux")]
+                                if let Some(stdin) = local_output.as_mut().and_then(|output| output.stdin.as_mut()) {
+                                    let _ = tokio::time::timeout(Duration::from_millis(100), stdin.write_all(&local_pcm(&pcm, gain))).await;
+                                }
+                                #[cfg(target_os = "windows")]
+                                if let Some((_, player)) = &local_output {
+                                    player.set_volume(gain);
+                                    if player.len() < 8 {
+                                        player.append(rodio::buffer::SamplesBuffer::new(
+                                            std::num::NonZeroU16::MIN,
+                                            std::num::NonZeroU32::new(48_000).unwrap(),
+                                            pcm.into_iter().map(|sample| f32::from(sample) / 32768.0).collect::<Vec<_>>(),
+                                        ));
+                                    }
+                                }
                             }
-                        }
                         }
                         let current = elapsed_samples / 48_000;
                         if current != last_state_second {
@@ -1383,14 +1337,11 @@ async fn run_host(worker: HostWorker) {
             drop(decoder);
             if is_video && ended_normally {
                 let drain = finish_video_audio(&pcm_sender);
-                #[cfg(target_os = "linux")]
                 if let Some(output) = video_output.take() {
                     tokio::join!(drain, output.finish());
                 } else {
                     drain.await;
                 }
-                #[cfg(not(target_os = "linux"))]
-                drain.await;
             }
             #[cfg(target_os = "windows")]
             if paused || seek_restart || retrying || stopped || superseded {

@@ -214,6 +214,8 @@
   "voice.sharedVideoPlayer": "Reprodutor de vídeo compartilhado",
   "voice.popOutVideo": "Abrir vídeo em outra janela",
   "voice.waitingSharedVideo": "Aguardando o vídeo compartilhado…",
+  "voice.connectingNativeVideo": "Conectando à transmissão de vídeo…",
+  "voice.noNativeVideoFrames": "Nenhum vídeo recebido. Confira se a outra pessoa ainda está compartilhando e tente novamente.",
   "voice.sharedMusicUnavailable": "Há música sendo compartilhada",
   "voice.sharedVideoUnavailable": "Há vídeo sendo compartilhado",
   "voice.sharedMediaRequiresModule": "Instale Mídia compartilhada para reproduzir neste dispositivo.",
