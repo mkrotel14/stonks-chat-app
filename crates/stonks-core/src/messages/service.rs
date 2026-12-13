@@ -7,10 +7,11 @@ use serde_json::Value;
 use super::models::{MessagePage, MessageQuery, SendMessageRequest, TimelineMessage};
 use super::normalize::{member_user_id, normalize_message, response_parts, valid_id};
 use super::request::{
-    authenticated_context, consume_json, execute_authenticated, invalid_input, request_messages,
+    authenticated_context, consume_json, execute_authenticated, invalid_input, json_response_bytes,
+    request_messages, unavailable,
 };
 use crate::error::CommandError;
-use crate::http::{HttpPolicy, RequestClass};
+use crate::http::{AuthenticatedContext, HttpPolicy, RequestClass};
 use crate::server::ServerSelection;
 
 /// Send a plain text message without a reply target.
@@ -49,6 +50,16 @@ pub async fn send_message(
     policy: &HttpPolicy,
     request: SendMessageRequest,
 ) -> Result<TimelineMessage, CommandError> {
+    let context = authenticated_context(policy)?;
+    send_message_with_context(policy, &context, request).await
+}
+
+/// Submit on the account that originally queued the message, including retries.
+pub async fn send_message_with_context(
+    policy: &HttpPolicy,
+    context: &AuthenticatedContext,
+    request: SendMessageRequest,
+) -> Result<TimelineMessage, CommandError> {
     let SendMessageRequest {
         channel_id,
         content,
@@ -80,7 +91,6 @@ pub async fn send_message(
     if content.is_none() && attachments.is_empty() {
         return Err(invalid_input("Write a message or attach a file."));
     }
-    let context = authenticated_context(policy)?;
     crate::server::validate_selection(&context.server)?;
     let mut body = serde_json::json!({"content": content, "attachments": attachments});
     if let Some(id) = reply_to {
@@ -102,25 +112,74 @@ pub async fn send_message(
         .json(&body);
     let response = execute_authenticated(
         policy,
-        &context,
+        context,
         request,
         RequestClass::Standard,
         "Could not send the message.",
     )
     .await?;
-    consume_json(
-        response,
-        "The server rejected the message.",
-        "Could not send the message.",
-        |value| {
-            normalize_message(
-                &value,
-                &HashMap::new(),
-                &HashMap::new(),
-                context.server.endpoints.autumn.as_deref(),
-            )
+    let normalize = |value| {
+        normalize_message(
+            &value,
+            &HashMap::new(),
+            &HashMap::new(),
+            context.server.endpoints.autumn.as_deref(),
+        )
+    };
+    let message = response.consume(
+        |status, _, bytes| {
+            if status == reqwest::StatusCode::CONFLICT {
+                return Ok(None);
+            }
+            normalize(json_response_bytes(
+                status,
+                bytes,
+                "The server rejected the message.",
+            )?)
+            .map(Some)
+        },
+        || unavailable("Could not send the message."),
+    )?;
+    if let Some(message) = message {
+        return Ok(message);
+    }
+    // Stoat reserves the key before handling the request and returns a conflict
+    // rather than replaying the original response. Only treat it as sent if
+    // recent history contains the exact nonce; never post under a new key here.
+    let response = request_messages(
+        policy,
+        context,
+        &MessageQuery {
+            channel_id: channel_id.clone(),
+            before: None,
+            nearby: None,
         },
     )
+    .await
+    .map_err(|_| unconfirmed_send())?;
+    consume_json(
+        response,
+        "Could not check whether the message was sent.",
+        "Could not check whether the message was sent.",
+        |value| {
+            let (messages, _, _) = response_parts(value);
+            messages
+                .into_iter()
+                .find(|message| {
+                    message.get("channel").and_then(Value::as_str) == Some(channel_id.as_str())
+                        && message.get("nonce").and_then(Value::as_str)
+                            == Some(idempotency_key.as_str())
+                })
+                .map(normalize)
+                .transpose()?
+                .ok_or_else(unconfirmed_send)
+        },
+    )
+    .map_err(|_| unconfirmed_send())
+}
+
+fn unconfirmed_send() -> CommandError {
+    unavailable("The server has seen this send attempt, but delivery could not be confirmed.")
 }
 
 #[cfg(test)]
@@ -151,6 +210,63 @@ mod composer_tests {
     #[tokio::test]
     async fn attachment_only_send_posts_opaque_ids_with_null_content_and_reply_flags() {
         assert_send(Some("01M0P54M56DA883E6ZYDK00BKD"), true).await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_key_checks_history_without_posting_again() {
+        for found in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}/api/", listener.local_addr().unwrap());
+            let channel = "01M0P54M56DA883E6ZYDK00BKC";
+            let message_id = "01M0P54M56DA883E6ZYDK00BKD";
+            let server = tokio::spawn(async move {
+                for method in ["POST", "GET"] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut header = Vec::new();
+                    while !header.ends_with(b"\r\n\r\n") {
+                        header.push(stream.read_u8().await.unwrap());
+                    }
+                    let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
+                    assert!(header.starts_with(&format!(
+                        "{} /api/channels/{}/messages",
+                        method.to_ascii_lowercase(),
+                        channel.to_ascii_lowercase()
+                    )));
+                    assert!(header.contains("x-session-token: local-test-token"));
+                    let (status, body) = if method == "POST" {
+                        assert!(header.contains("idempotency-key: retry-key"));
+                        let size = header
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        stream.read_exact(&mut vec![0; size]).await.unwrap();
+                        ("409 Conflict", "{}".to_string())
+                    } else {
+                        let nonce = if found { "retry-key" } else { "another-key" };
+                        ("200 OK", serde_json::json!([
+                            {"_id": message_id, "author": channel, "channel": channel, "nonce": nonce, "content": "hello"}
+                        ]).to_string())
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                }
+            });
+            let selection = serde_json::from_value(serde_json::json!({"deploymentUrl":api,"displayName":"test","official":false,"apiVersion":"test","endpoints":{"api":api,"websocket":"wss://example.com","autumn":null,"january":null,"gifbox":null,"livekitEnabled":false}})).unwrap();
+            let policy = HttpPolicy::new(Arc::new(Session(selection))).unwrap();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                send_text(&policy, channel, "hello", "retry-key"),
+            )
+            .await
+            .unwrap();
+            if found {
+                assert_eq!(result.unwrap().id, message_id);
+            } else {
+                assert_eq!(result.unwrap_err(), unconfirmed_send());
+            }
+            server.await.unwrap();
+        }
     }
 
     async fn assert_send(reply_to: Option<&'static str>, attachment_only: bool) {

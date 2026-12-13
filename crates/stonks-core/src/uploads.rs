@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::{
     error::{CommandError, ErrorCode},
-    http::{HttpPolicy, RequestClass},
+    http::{AuthenticatedContext, HttpPolicy, RequestClass},
     messages::request::{
         authenticated_context, consume_json, execute_authenticated, invalid_input, invalid_response,
     },
@@ -100,9 +100,17 @@ pub async fn upload_attachment(
     path: &Path,
     spoiler: bool,
 ) -> Result<crate::messages::models::UploadedAttachment, CommandError> {
-    use crate::messages::models::{attachment_content_type, UploadedAttachment};
-
     let context = authenticated_context(policy)?;
+    upload_attachment_with_context(policy, &context, path, spoiler).await
+}
+
+pub async fn upload_attachment_with_context(
+    policy: &HttpPolicy,
+    context: &AuthenticatedContext,
+    path: &Path,
+    spoiler: bool,
+) -> Result<crate::messages::models::UploadedAttachment, CommandError> {
+    use crate::messages::models::{attachment_content_type, UploadedAttachment};
     let mut url = autumn_endpoint(&context.server)?;
     url.path_segments_mut()
         .map_err(|_| invalid_input("The file service address is invalid."))?
@@ -139,7 +147,7 @@ pub async fn upload_attachment(
         .multipart(multipart::Form::new().part("file", part));
     let response = execute_authenticated(
         policy,
-        &context,
+        context,
         request,
         RequestClass::Transfer,
         "Could not upload the attachment.",

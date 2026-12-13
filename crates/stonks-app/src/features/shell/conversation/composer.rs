@@ -51,7 +51,9 @@ impl ShellView {
             let can_mention_everyone = allows(1 << 37);
             let can_mention_roles = allows(1 << 38);
             let playback_available = crate::features::settings::modules::playback_available(cx);
+            let account = session.account_context().map(|(_, context)| context);
             self.composer.update(cx, |composer, cx| {
+                composer.set_send_account(account);
                 composer.set_channel(
                     channel.id.clone(),
                     &channel_label(channel, Some(snapshot)),

@@ -1,7 +1,11 @@
 //! Composer-owned picker lifecycle and source custom-emoji permission scope.
+pub(super) mod suggestions;
 pub(super) mod tokens;
 
-use super::{Composer, Request};
+use super::{
+    mentions::{SuggestionChoice, SuggestionRow},
+    Composer, Request,
+};
 use crate::runtime::spawn_core;
 use crate::{
     session::{Session, SessionEvent},
@@ -15,7 +19,8 @@ use gpui_kit::*;
 use std::ops::Range;
 use stonks_ui::{
     components::{
-        Button, ButtonVariant, CustomEmoji, EmojiPickerEvent, UiCloseButton, UiEmojiPicker,
+        Button, ButtonVariant, CustomEmoji, EmojiGlyph, EmojiPickerEvent, UiCloseButton,
+        UiEmojiPicker,
     },
     i18n::t,
     icons::Icon,
@@ -270,6 +275,98 @@ impl Composer {
             });
         }
     }
+    pub(super) fn emoji_completion(
+        &self,
+        cx: &App,
+    ) -> Option<(Range<usize>, Vec<suggestions::Suggestion<'_>>)> {
+        let caret = self.suggestion_caret(cx)?;
+        let (range, matches) = suggestions::complete(
+            self.input.read(cx).value().as_ref(),
+            caret,
+            &self.emoji.custom,
+        )?;
+        if self
+            .state
+            .draft_mentions()
+            .iter()
+            .any(|mention| range.start < mention.range.end && mention.range.start < range.end)
+        {
+            return None;
+        }
+        Some((range, matches))
+    }
+
+    pub(super) fn choose_emoji_suggestion(
+        &mut self,
+        choice: &suggestions::Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((range, matches)) = self.emoji_completion(cx) else {
+            return;
+        };
+        let Some(suggestion) = matches
+            .into_iter()
+            .find(|suggestion| suggestion.is_choice(choice))
+        else {
+            return;
+        };
+        let text = suggestion.insertion(
+            &self.emoji.custom,
+            range.end == self.input.read(cx).value().len(),
+        );
+        self.replace_text(text, Some(range), window, cx);
+        self.mentions.open = false;
+        self.mentions.selected = 0;
+        cx.notify();
+    }
+
+    pub(super) fn emoji_suggestion_popup(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (_, matches) = self.emoji_completion(cx)?;
+        let selected = self.mentions.selected(matches.len());
+        let rows = matches
+            .into_iter()
+            .enumerate()
+            .map(|(index, suggestion)| {
+                let label = format!(":{}:", suggestion.shortcode());
+                let (glyph, detail, image) = match suggestion {
+                    suggestions::Suggestion::Unicode { glyph, .. } => (glyph, None, None),
+                    suggestions::Suggestion::Custom(emoji) => (
+                        label.as_str(),
+                        emoji.server_name.clone(),
+                        self.mention_image(emoji.url.as_deref(), cx),
+                    ),
+                };
+                let icon = EmojiGlyph::new(("suggested-emoji", index), glyph.to_owned())
+                    .size(24.)
+                    .custom_image(image)
+                    .into_any_element();
+                self.suggestion_row(
+                    index,
+                    index == selected,
+                    SuggestionRow {
+                        label,
+                        detail,
+                        icon,
+                        choice: SuggestionChoice::Emoji(suggestion.choice()),
+                    },
+                    theme,
+                    cx,
+                )
+            })
+            .collect();
+        Some(self.suggestion_panel(
+            "composer-emoji-completions",
+            "Emoji suggestions",
+            rows,
+            theme,
+        ))
+    }
+
     pub(super) fn select_emoji(
         &mut self,
         event: &EmojiPickerEvent,

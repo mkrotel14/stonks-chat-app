@@ -1,7 +1,7 @@
 //! Shared native avatar and image-preview geometry, using semantic tokens.
 use crate::Theme;
 use gpui_kit::{
-    div, img, px, Div, FontWeight, InteractiveElement, ObjectFit, ParentElement, RenderImage,
+    div, img, px, Div, FontWeight, InteractiveElement, ObjectFit, ParentElement, RenderImage, Rgba,
     Styled, StyledImage,
 };
 use std::sync::Arc;
@@ -89,6 +89,40 @@ pub fn avatar(theme: &Theme, name: &str, size: f32, image: Option<Arc<RenderImag
     root
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AvatarPresence {
+    Offline,
+    Online,
+    Away,
+    Busy,
+    Focus,
+}
+
+impl AvatarPresence {
+    fn new(online: bool, presence: Option<&str>) -> Self {
+        if !online {
+            return Self::Offline;
+        }
+        match presence.unwrap_or_default().to_ascii_lowercase().as_str() {
+            "offline" | "invisible" => Self::Offline,
+            "idle" | "away" => Self::Away,
+            "busy" => Self::Busy,
+            "focus" => Self::Focus,
+            _ => Self::Online,
+        }
+    }
+
+    fn color(self, theme: &Theme) -> Rgba {
+        match self {
+            Self::Offline => theme.text_muted,
+            Self::Online => theme.success,
+            Self::Away => theme.presence_away,
+            Self::Busy => theme.presence_busy,
+            Self::Focus => theme.focus,
+        }
+    }
+}
+
 pub fn presence_avatar_with_device(
     theme: &Theme,
     name: &str,
@@ -97,29 +131,20 @@ pub fn presence_avatar_with_device(
     mobile_online: bool,
     image: Option<Arc<RenderImage>>,
 ) -> Div {
-    let presence = presence.unwrap_or_default().to_ascii_lowercase();
-    let visible_online = online && !matches!(presence.as_str(), "offline" | "invisible");
-    let color = if !visible_online {
-        theme.text_muted
-    } else {
-        match presence.as_str() {
-            "idle" | "away" => theme.warning,
-            "busy" => theme.danger,
-            "focus" => theme.focus,
-            _ => theme.success,
-        }
-    };
+    let presence = AvatarPresence::new(online, presence);
+    let color = presence.color(theme);
+    let mobile = mobile_online && presence != AvatarPresence::Offline;
     let badge = div()
         .absolute()
         .right(px(-2.))
         .bottom(px(-2.))
+        .flex()
+        .items_center()
+        .justify_center()
         .rounded(px(theme.radius_pill));
-    let badge = if mobile_online && visible_online {
+    let badge = if mobile {
         badge
             .size(px(18.))
-            .flex()
-            .items_center()
-            .justify_center()
             .bg(theme.surface)
             .child(crate::icons::Icon::SessionMobile.render(color, 14.))
     } else {
@@ -128,6 +153,29 @@ pub fn presence_avatar_with_device(
             .border_3()
             .border_color(theme.surface)
             .bg(color)
+    };
+    // Keep Busy recognizable without hue, including inside the phone glyph.
+    let badge = if presence == AvatarPresence::Busy {
+        let mark = div()
+            .w(px(if mobile { 3. } else { 6. }))
+            .h(px(2.))
+            .rounded(px(theme.radius_pill))
+            .bg(if mobile { color } else { theme.surface });
+        if mobile {
+            badge.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(mark),
+            )
+        } else {
+            badge.child(mark)
+        }
+    } else {
+        badge
     };
     div()
         .relative()
@@ -193,6 +241,45 @@ fn preview_size(dimensions: (Option<u64>, Option<u64>), available: f32) -> (f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presence_badges_group_away_aliases_and_keep_busy_distinct() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for status in ["Idle", "Away", "aWaY"] {
+                let presence = AvatarPresence::new(true, Some(status));
+                assert_eq!(presence, AvatarPresence::Away);
+                assert_eq!(presence.color(&theme), theme.presence_away);
+            }
+            let busy = AvatarPresence::new(true, Some("Busy"));
+            assert_eq!(busy, AvatarPresence::Busy);
+            assert_eq!(busy.color(&theme), theme.presence_busy);
+            assert_ne!(busy.color(&theme), theme.presence_away);
+        }
+    }
+
+    #[test]
+    fn presence_badges_preserve_visibility_and_other_statuses() {
+        for status in ["Offline", "Invisible"] {
+            assert_eq!(
+                AvatarPresence::new(true, Some(status)),
+                AvatarPresence::Offline
+            );
+        }
+        assert_eq!(
+            AvatarPresence::new(false, Some("Busy")),
+            AvatarPresence::Offline
+        );
+        assert_eq!(
+            AvatarPresence::new(true, Some("Focus")),
+            AvatarPresence::Focus
+        );
+        assert_eq!(
+            AvatarPresence::new(true, Some("Online")),
+            AvatarPresence::Online
+        );
+        assert_eq!(AvatarPresence::new(true, None), AvatarPresence::Online);
+    }
+
     #[test]
     fn preview_geometry_preserves_aspect_and_fits_narrow_panes() {
         assert_eq!(preview_size((Some(1920), Some(1080)), 480.), (480., 270.));

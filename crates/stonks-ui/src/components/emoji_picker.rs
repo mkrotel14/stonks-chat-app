@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::{rc::Rc, sync::Arc};
 mod catalog;
+pub use catalog::shortcode_matches;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomEmoji {

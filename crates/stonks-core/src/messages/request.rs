@@ -2,11 +2,11 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use url::Url;
 
+use crate::error::{CommandError, ErrorCode};
 use crate::http::{
     AuthenticatedContext, BoundedResponse, ContextError, HttpPolicy, HttpPolicyError, RequestClass,
     MAX_JSON_RESPONSE_BYTES,
 };
-use crate::error::{CommandError, ErrorCode};
 use crate::server::ServerSelection;
 
 use super::models::{MessageQuery, ReactionRequest};
@@ -63,20 +63,7 @@ pub async fn request_messages(
     context: &AuthenticatedContext,
     query: &MessageQuery,
 ) -> Result<BoundedResponse, CommandError> {
-    let mut url = Url::parse(&context.server.endpoints.api).map_err(|_| {
-        error(
-            ErrorCode::NotConfigured,
-            "The selected Stoat API address is invalid.",
-        )
-    })?;
-    url.path_segments_mut()
-        .map_err(|_| {
-            error(
-                ErrorCode::NotConfigured,
-                "The selected Stoat API address is invalid.",
-            )
-        })?
-        .extend(["channels", &query.channel_id, "messages"]);
+    let mut url = message_url(&context.server, &query.channel_id, None)?;
     {
         let mut pairs = url.query_pairs_mut();
         pairs
@@ -121,7 +108,8 @@ pub fn message_url(
             "The selected Stoat API address is invalid.",
         )
     })?;
-    path.pop_if_empty().extend(["channels", channel_id, "messages"]);
+    path.pop_if_empty()
+        .extend(["channels", channel_id, "messages"]);
     if let Some(message_id) = message_id {
         path.push(message_id);
     }
@@ -143,9 +131,7 @@ pub fn consume_json<T>(
     )
 }
 
-pub fn authenticated_context(
-    policy: &HttpPolicy,
-) -> Result<AuthenticatedContext, CommandError> {
+pub fn authenticated_context(policy: &HttpPolicy) -> Result<AuthenticatedContext, CommandError> {
     policy
         .authenticated_context()
         .map_err(|context_error| match context_error {

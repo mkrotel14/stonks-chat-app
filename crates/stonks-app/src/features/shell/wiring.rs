@@ -51,6 +51,14 @@ impl ShellView {
                             composer.set_reply(message, window, cx);
                         });
                     }
+                    TimelineEvent::RetrySend(key) => this.composer.update(cx, |composer, cx| {
+                        composer.retry_send(key, window, cx);
+                    }),
+                    TimelineEvent::SendAcknowledged(key) => {
+                        this.composer.update(cx, |composer, cx| {
+                            composer.acknowledge_send(key, window, cx);
+                        })
+                    }
                     TimelineEvent::ActionUiChanged => {}
                     TimelineEvent::ResetMedia => {
                         let timeline = this.timeline.clone();
@@ -164,11 +172,10 @@ impl ShellView {
         let panel_observe = cx.observe(&message_panel, |_, _, cx| cx.notify());
         let images_observe = cx.observe(&images, |_, _, cx| cx.notify());
         let timeline_sent = timeline.clone();
-        let composer_sub = cx.subscribe(&composer, move |_, _, event: &composer::Sent, cx| {
-            timeline_sent.update(cx, |timeline, cx| {
-                timeline.receive_sent(event.0.clone(), cx)
-            })
-        });
+        let composer_sub =
+            cx.subscribe(&composer, move |_, _, event: &composer::OutboxEvent, cx| {
+                timeline_sent.update(cx, |timeline, cx| timeline.apply_outbox(event, cx));
+            });
         let typing_session = session.clone();
         let typing_sub = cx.subscribe(&composer, move |_, _, event: &composer::Typing, cx| {
             let _ = typing_session

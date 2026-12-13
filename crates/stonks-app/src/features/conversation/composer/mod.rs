@@ -1,9 +1,15 @@
 //! Native message composer: shared state, host API, and editor event wiring.
 use futures_util::future::AbortHandle;
 use gpui_kit::component::input::{InputEvent, TextareaState};
-use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Subscription, Task, Window};
-use std::{collections::HashMap, rc::Rc, sync::Arc, time::Instant};
-use stonks_core::{http::HttpPolicy, messages::models::TimelineMessage, voice::MediaMode};
+use gpui_kit::{
+    App, AppContext, Context, Entity, EventEmitter, Pixels, Point, Subscription, Task, Window,
+};
+use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
+use stonks_core::{
+    http::{AuthenticatedContext, HttpPolicy},
+    messages::models::TimelineMessage,
+    voice::MediaMode,
+};
 
 mod attachments;
 mod editor;
@@ -45,13 +51,41 @@ pub(crate) fn media_queue_unavailable(mode: MediaMode) -> String {
     }
 }
 
-pub struct Sent(pub TimelineMessage);
+#[derive(Clone)]
+pub struct OutgoingMessage {
+    pub key: String,
+    pub channel: String,
+    pub content: String,
+    pub attachments: Vec<String>,
+    pub reply_to: Option<String>,
+    pub origin: Option<Point<Pixels>>,
+}
+
+pub enum OutboxEvent {
+    Queued(OutgoingMessage),
+    Retrying {
+        key: String,
+        nonce: String,
+    },
+    Failed {
+        key: String,
+        error: String,
+    },
+    Confirmed {
+        key: String,
+        message: Box<TimelineMessage>,
+    },
+    Cleared,
+}
 
 pub struct Composer {
     input: Entity<TextareaState>,
     state: ComposerState,
     policy: Arc<HttpPolicy>,
-    requests: HashMap<u64, Request>,
+    requests: HashMap<String, Request>,
+    outbox: send::Outbox,
+    send_account: Option<AuthenticatedContext>,
+    input_origin: Rc<Cell<Option<Point<Pixels>>>>,
     pub(crate) media_route: Option<MediaRoute>,
     attachment_route: Option<AttachmentRoute>,
     attachment_access: Option<AttachmentAccess>,
@@ -68,7 +102,7 @@ pub struct Composer {
     mentions: mentions::Mentions,
     _subscriptions: Vec<Subscription>,
 }
-impl EventEmitter<Sent> for Composer {}
+impl EventEmitter<OutboxEvent> for Composer {}
 impl EventEmitter<Typing> for Composer {}
 
 impl Composer {
@@ -79,13 +113,7 @@ impl Composer {
         let subscriptions = vec![
             cx.intercept_keystrokes(move |event, window, cx| {
                 let _ = composer.update(cx, |this, cx| {
-                    let key = &event.keystroke;
-                    // Let the editor extend a selection instead of navigating suggestions.
-                    if !(key.modifiers.shift && matches!(key.key.as_str(), "up" | "down"))
-                        && this.input.read(cx).selected_range().is_empty()
-                    {
-                        this.mention_key(key, window, cx);
-                    }
+                    this.suggestion_key(&event.keystroke, window, cx);
                 });
             }),
             cx.observe(&input, |_, _, cx| cx.notify()),
@@ -115,6 +143,9 @@ impl Composer {
             state: ComposerState::default(),
             policy,
             requests: HashMap::new(),
+            outbox: Default::default(),
+            send_account: None,
+            input_origin: Default::default(),
             media_route: None,
             attachment_route: None,
             attachment_access: None,

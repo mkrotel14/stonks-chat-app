@@ -11,43 +11,27 @@ pub(super) struct ReplyDraft {
     pub excerpt: Option<String>,
 }
 
-struct Retry {
-    content: String,
-    reply_to: Option<String>,
-    key: String,
-    files: Vec<(u64, bool)>,
-    uploaded: Vec<String>,
-}
-
-pub(super) enum SubmitError {
-    Media(String),
-    Send(String),
-}
-
 #[derive(Default)]
 struct Draft {
     text: String,
     mentions: Vec<DraftMention>,
     revision: u64,
-    error: Option<SubmitError>,
+    error: Option<String>,
     reply: Option<ReplyDraft>,
-    retry: Option<Retry>,
     files: Vec<PickedAttachment>,
     picker_error: Option<String>,
-    inflight: Option<Attempt>,
     media: Option<u64>,
 }
 
 #[derive(Clone)]
 pub struct Attempt {
-    pub id: u64,
     pub channel: String,
     pub content: String,
     pub reply_to: Option<String>,
     pub key: String,
+    pub nonce: String,
     pub files: Vec<Attachment>,
     pub uploaded: Vec<String>,
-    revision: u64,
 }
 
 pub(super) struct MediaAttempt {
@@ -57,11 +41,6 @@ pub(super) struct MediaAttempt {
     id: u64,
     revision: u64,
     navigation: u64,
-}
-
-pub struct Completion {
-    pub channel: String,
-    pub cleared: bool,
 }
 
 #[derive(Default)]
@@ -102,8 +81,8 @@ impl ComposerState {
         true
     }
 
-    pub(super) fn error(&self) -> Option<&SubmitError> {
-        self.active_draft()?.error.as_ref()
+    pub(super) fn error(&self) -> Option<&str> {
+        self.active_draft()?.error.as_deref()
     }
     fn active_draft(&self) -> Option<&Draft> {
         self.drafts.get(self.active.as_ref()?)
@@ -113,7 +92,7 @@ impl ComposerState {
     }
     pub fn sending_here(&self) -> bool {
         self.active_draft()
-            .is_some_and(|draft| draft.inflight.is_some() || draft.media.is_some())
+            .is_some_and(|draft| draft.media.is_some())
     }
     pub fn can_send(&self) -> bool {
         self.active.is_some()
@@ -195,9 +174,7 @@ impl ComposerState {
             draft.revision = draft.revision.wrapping_add(1);
             mentions::reconcile(&draft.text, &text, &mut draft.mentions);
             draft.text = text;
-            if matches!(draft.error, Some(SubmitError::Media(_))) {
-                draft.error = None;
-            }
+            draft.error = None;
         }
     }
 
@@ -275,12 +252,11 @@ impl ComposerState {
                 draft.text.clear();
                 draft.mentions.clear();
                 draft.reply = None;
-                draft.retry = None;
                 draft.revision = draft.revision.wrapping_add(1);
                 true
             }
             Some(Err(error)) => {
-                draft.error = Some(SubmitError::Media(error));
+                draft.error = Some(error);
                 false
             }
             None => false,
@@ -305,78 +281,25 @@ impl ComposerState {
         if draft.files.is_empty() && media_command(&content).is_some() {
             return None;
         }
-        let content = content.trim_end().to_owned();
-        let reply_to = draft.reply.as_ref().map(|reply| reply.id.clone());
-        let files: Vec<_> = draft
-            .files
-            .iter()
-            .map(|file| file.payload.clone())
-            .collect();
-        let identity: Vec<_> = files.iter().map(|file| (file.id, file.spoiler)).collect();
-        let (key, uploaded) = draft
-            .retry
-            .as_ref()
-            .filter(|retry| {
-                retry.content == content && retry.reply_to == reply_to && retry.files == identity
-            })
-            .map(|retry| (retry.key.clone(), retry.uploaded.clone()))
-            .unwrap_or_else(|| (key(), Vec::new()));
-        draft.error = None;
-        draft.retry = Some(Retry {
-            content: content.clone(),
-            reply_to: reply_to.clone(),
-            key: key.clone(),
-            files: identity,
-            uploaded: uploaded.clone(),
-        });
-        self.next_attempt = self.next_attempt.wrapping_add(1);
+        let key = key();
         let attempt = Attempt {
-            id: self.next_attempt,
             channel,
-            content,
-            reply_to,
+            content: content.trim_end().to_owned(),
+            reply_to: draft.reply.take().map(|reply| reply.id),
+            nonce: key.clone(),
             key,
-            files,
-            uploaded,
-            revision: draft.revision,
+            files: std::mem::take(&mut draft.files)
+                .into_iter()
+                .map(|file| file.payload)
+                .collect(),
+            uploaded: Vec::new(),
         };
-        draft.inflight = Some(attempt.clone());
+        draft.text.clear();
+        draft.mentions.clear();
+        draft.error = None;
+        draft.picker_error = None;
+        draft.revision = draft.revision.wrapping_add(1);
         Some(attempt)
-    }
-
-    pub fn complete(
-        &mut self,
-        channel: &str,
-        id: u64,
-        error: Option<String>,
-        uploaded: Vec<String>,
-    ) -> Option<Completion> {
-        let draft = self.drafts.get_mut(channel)?;
-        if draft.inflight.as_ref()?.id != id {
-            return None;
-        }
-        let attempt = draft.inflight.take()?;
-        let cleared = error.is_none() && draft.revision == attempt.revision;
-        if cleared {
-            draft.text.clear();
-            draft.mentions.clear();
-            draft.reply = None;
-            draft.files.clear();
-            draft.picker_error = None;
-            draft.revision = draft.revision.wrapping_add(1);
-        }
-        if error.is_none() {
-            draft.retry = None;
-        } else if uploaded.len() <= attempt.files.len() && uploaded.starts_with(&attempt.uploaded) {
-            if let Some(retry) = &mut draft.retry {
-                retry.uploaded = uploaded;
-            }
-        }
-        draft.error = error.map(SubmitError::Send);
-        Some(Completion {
-            channel: attempt.channel,
-            cleared,
-        })
     }
 
     /// Logout/deployment changes must not retain another account's drafts.
@@ -443,102 +366,39 @@ mod tests {
         state
     }
     #[test]
-    fn drafts_and_errors_are_owned_by_their_channel() {
+    fn ordinary_sends_take_the_draft_immediately_and_allow_the_next_message() {
         let mut state = active("a", "first");
-        let send = state.begin(|| "a-key".into()).unwrap();
-        state.complete(&send.channel, send.id, Some("failed".into()), vec![]);
-        state.activate(Some("b".into()), "first".into());
-        assert_eq!(state.value(), "");
-        assert!(state.error().is_none());
-        state.edit("second".into());
-        state.activate(Some("a".into()), "second".into());
-        assert_eq!(state.value(), "first");
-        assert!(matches!(state.error(), Some(SubmitError::Send(error)) if error == "failed"));
-    }
-    #[test]
-    fn failed_retries_keep_the_key_even_after_a_send_in_another_channel() {
-        let mut state = active("a", " first ");
         let first = state.begin(|| "a-key".into()).unwrap();
-        state.complete(&first.channel, first.id, Some("uncertain".into()), vec![]);
-        state.activate(Some("b".into()), " first ".into());
+        assert_eq!(state.value(), "");
+        assert!(!state.sending_here());
+        assert!(state.begin(|| panic!("empty draft")).is_none());
         state.edit("second".into());
         let second = state.begin(|| "b-key".into()).unwrap();
-        state.complete(&second.channel, second.id, None, vec![]);
-        state.activate(Some("a".into()), String::new());
-        state.edit("first".into());
-        assert_eq!(state.begin(|| "wrong-key".into()).unwrap().key, "a-key");
-    }
-    #[test]
-    fn edits_and_even_reverted_edits_are_not_cleared_by_an_old_response() {
-        let mut state = active("a", "hello");
-        let attempt = state.begin(|| "key".into()).unwrap();
-        state.edit("hello again".into());
-        state.edit("hello".into());
-        assert!(
-            !state
-                .complete(&attempt.channel, attempt.id, None, vec![])
-                .unwrap()
-                .cleared
+        assert_eq!(
+            (first.content.as_str(), second.content.as_str()),
+            ("first", "second")
         );
-        assert_eq!(state.value(), "hello");
-    }
-    #[test]
-    fn completion_of_a_previous_channel_preserves_the_visible_draft() {
-        let mut state = active("a", "hello");
-        let attempt = state.begin(|| "key".into()).unwrap();
-        state.activate(Some("b".into()), "hello".into());
-        state.edit("draft b".into());
-        assert!(
-            state
-                .complete(&attempt.channel, attempt.id, None, vec![])
-                .unwrap()
-                .cleared
-        );
-        assert_eq!(state.value(), "draft b");
-        state.activate(Some("a".into()), "draft b".into());
+        assert_ne!(first.key, second.key);
+        state.edit("untouched draft".into());
+        state.activate(Some("b".into()), "untouched draft".into());
         assert_eq!(state.value(), "");
-    }
-    #[test]
-    fn reset_rejects_stale_responses_and_removes_private_drafts() {
-        let mut state = active("a", "private");
-        let old = state.begin(|| "key".into()).unwrap();
-        state.reset();
         state.activate(Some("a".into()), String::new());
-        assert_eq!(state.value(), "");
-        state.edit("new account".into());
-        let new = state.begin(|| "new-key".into()).unwrap();
-        assert_ne!(old.id, new.id);
-        assert!(state.complete(&old.channel, old.id, None, vec![]).is_none());
-        assert!(state.sending_here());
-        assert_eq!(state.value(), "new account");
+        assert_eq!(state.value(), "untouched draft");
     }
+
     #[test]
-    fn mapped_custom_emoji_payload_retries_match_wire_content_and_clear_display_draft() {
+    fn send_keeps_serialized_content_and_separates_the_reply_from_the_next_draft() {
         let mut state = active("a", " :wave: ");
-        let first = state
-            .begin_with_content(":id-one:".into(), || "first".into())
+        state.set_reply(Some(reply("old")));
+        let attempt = state
+            .begin_with_content(":emoji-id:".into(), || "first".into())
             .unwrap();
-        assert_eq!(first.content, ":id-one:");
-        state.complete(&first.channel, first.id, Some("uncertain".into()), vec![]);
-        assert_eq!(state.value(), " :wave: ");
-        let retry = state
-            .begin_with_content(":id-one:".into(), || "wrong".into())
-            .unwrap();
-        assert_eq!(retry.key, "first");
-        state.complete(&retry.channel, retry.id, Some("uncertain".into()), vec![]);
-        // A renamed/replaced emoji mapping changes the actual request body,
-        // so it must not reuse the idempotency key for the old payload.
-        let changed = state
-            .begin_with_content(":id-two:".into(), || "changed".into())
-            .unwrap();
-        assert_eq!(changed.key, "changed");
-        assert!(
-            state
-                .complete(&changed.channel, changed.id, None, vec![])
-                .unwrap()
-                .cleared
-        );
-        assert_eq!(state.value(), "");
+        assert_eq!(attempt.content, ":emoji-id:");
+        assert_eq!(attempt.reply_to.as_deref(), Some("old"));
+        assert!(state.reply().is_none());
+        state.set_reply(Some(reply("new")));
+        assert_eq!(attempt.reply_to.as_deref(), Some("old"));
+        assert_eq!(state.reply(), Some(&reply("new")));
     }
 
     fn reply(id: &str) -> ReplyDraft {
@@ -560,79 +420,13 @@ mod tests {
         state.activate(Some("a".into()), String::new());
         assert_eq!(state.reply(), Some(&reply("a-target")));
         let attempt = state.begin(|| "sent".into()).unwrap();
-        state.activate(Some("b".into()), "hello".into());
-        assert!(
-            state
-                .complete(&attempt.channel, attempt.id, None, vec![])
-                .unwrap()
-                .cleared
-        );
-        assert_eq!(state.reply(), Some(&reply("b-target")));
-        state.activate(Some("a".into()), String::new());
+        assert_eq!(attempt.reply_to.as_deref(), Some("a-target"));
         assert!(state.reply().is_none());
+        state.activate(Some("b".into()), String::new());
+        assert_eq!(state.reply(), Some(&reply("b-target")));
         state.reset();
         state.activate(Some("b".into()), String::new());
         assert!(state.reply().is_none());
-    }
-
-    #[test]
-    fn retry_matches_content_and_reply_id_but_not_preview_metadata() {
-        let mut state = active("a", "hello");
-        state.set_reply(Some(reply("first")));
-        let first = state.begin(|| "first-key".into()).unwrap();
-        state.complete(&first.channel, first.id, Some("uncertain".into()), vec![]);
-        let mut updated = reply("first");
-        updated.excerpt = Some("edited preview".into());
-        state.set_reply(Some(updated));
-        let retry = state.begin(|| "unused".into()).unwrap();
-        assert_eq!(retry.key, "first-key");
-        assert_eq!(retry.reply_to.as_deref(), Some("first"));
-        state.complete(&retry.channel, retry.id, Some("uncertain".into()), vec![]);
-        state.set_reply(Some(reply("second")));
-        let changed = state.begin(|| "second-key".into()).unwrap();
-        assert_eq!(changed.key, "second-key");
-        state.complete(
-            &changed.channel,
-            changed.id,
-            Some("uncertain".into()),
-            vec![],
-        );
-        state.set_reply(None);
-        let plain = state.begin(|| "plain-key".into()).unwrap();
-        assert_eq!(plain.key, "plain-key");
-        assert!(plain.reply_to.is_none());
-    }
-
-    #[test]
-    fn changing_or_canceling_reply_during_send_preserves_the_new_draft() {
-        for replacement in [Some(reply("new")), None] {
-            let mut state = active("a", "hello");
-            state.set_reply(Some(reply("old")));
-            let send = state.begin(|| "old-key".into()).unwrap();
-            state.set_reply(replacement.clone());
-            assert_eq!(send.reply_to.as_deref(), Some("old"));
-            assert!(
-                !state
-                    .complete(&send.channel, send.id, None, vec![])
-                    .unwrap()
-                    .cleared
-            );
-            assert_eq!(state.value(), "hello");
-            assert_eq!(state.reply(), replacement.as_ref());
-        }
-    }
-
-    #[test]
-    fn blank_and_duplicate_submissions_are_rejected() {
-        let mut state = active("a", " \n ");
-        assert!(state.begin(|| "key".into()).is_none());
-        state.edit("ready".into());
-        let attempt = state.begin(|| "key".into()).unwrap();
-        assert!(state.begin(|| "second".into()).is_none());
-        state.complete(&attempt.channel, attempt.id, None, vec![]);
-        assert!(state
-            .complete(&attempt.channel, attempt.id, None, vec![])
-            .is_none());
     }
 
     fn picked(id: u64) -> PickedAttachment {
@@ -739,7 +533,7 @@ mod tests {
             assert!(state.begin_media(command).is_none());
             assert!(!state.complete_media(attempt, Some(Err("failed".into()))));
             assert!(!state.sending_here());
-            assert!(matches!(state.error(), Some(SubmitError::Media(error)) if error == "failed"));
+            assert!(state.error() == Some("failed"));
             assert_eq!(state.value(), command);
             assert_eq!(state.reply(), Some(&reply("target")));
 
@@ -806,60 +600,17 @@ mod tests {
     }
 
     #[test]
-    fn attachment_only_retry_resumes_prefix_and_spoiler_changes_identity() {
-        let mut state = active("a", " ");
-        state.finish_pick(state.navigation(), Ok(vec![picked(1), picked(2)]));
-        let first = state.begin(|| "first".into()).unwrap();
-        assert!(first.content.is_empty());
-        assert_eq!(first.files.len(), 2);
-        state.complete(
-            "a",
-            first.id,
-            Some("failed".into()),
-            vec!["uploaded".into()],
-        );
-        let retry = state.begin(|| "unused".into()).unwrap();
-        assert_eq!(retry.key, first.key);
-        assert_eq!(retry.uploaded, ["uploaded"]);
-        state.complete(
-            "a",
-            retry.id,
-            Some("uncertain".into()),
-            vec!["unexpected-replacement".into()],
-        );
-        let resumed = state.begin(|| "unused".into()).unwrap();
-        assert_eq!(resumed.uploaded, ["uploaded"]);
-        state.complete("a", resumed.id, Some("failed".into()), resumed.uploaded);
-        state.set_spoiler(2, true);
-        let changed = state.begin(|| "changed".into()).unwrap();
-        assert_eq!(changed.key, "changed");
-        assert!(changed.uploaded.is_empty());
-        assert!(changed.files[1].spoiler);
-        assert!(
-            state
-                .complete("a", changed.id, None, vec![])
-                .unwrap()
-                .cleared
-        );
-        assert!(state.files().is_empty());
-    }
-
-    #[test]
-    fn channels_send_independently_and_completion_preserves_new_attachments() {
-        let mut state = active("a", "hello");
+    fn attachments_move_to_the_request_and_a_new_draft_can_add_more() {
+        let mut state = active("a", "");
         state.finish_pick(state.navigation(), Ok(vec![picked(1)]));
-        let a = state.begin(|| "a".into()).unwrap();
-        state.remove_file(1);
+        state.set_spoiler(1, true);
+        let attempt = state.begin(|| "first".into()).unwrap();
+        assert!(attempt.content.is_empty());
+        assert_eq!(attempt.files.len(), 1);
+        assert!(attempt.files[0].spoiler);
+        assert!(state.files().is_empty());
         state.finish_pick(state.navigation(), Ok(vec![picked(2)]));
-        state.activate(Some("b".into()), "hello".into());
-        state.edit("second".into());
-        let b = state.begin(|| "b".into()).unwrap();
-        assert!(state.complete("b", a.id, None, vec![]).is_none());
-        assert!(!state.complete("a", a.id, None, vec![]).unwrap().cleared);
-        assert!(state.sending_here());
-        assert!(state.complete("b", b.id, None, vec![]).unwrap().cleared);
-        state.activate(Some("a".into()), String::new());
-        assert_eq!(state.value(), "hello");
         assert_eq!(state.files()[0].payload.id, 2);
+        assert_eq!(attempt.files[0].id, 1);
     }
 }

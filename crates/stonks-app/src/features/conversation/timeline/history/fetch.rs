@@ -94,7 +94,8 @@ impl Timeline {
                             this.oldest_cursor = Some(oldest);
                         }
                         if before.is_none() {
-                            this.list.reset(this.messages.len() + 1);
+                            this.list
+                                .reset(this.messages.len() + 1 + this.outgoing_count());
                             this.list.set_follow_mode(FollowMode::Tail);
                             this.pinned_to_bottom = true;
                             if let Some(target) = nearby.as_ref() {

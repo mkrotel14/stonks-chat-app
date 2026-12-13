@@ -1,5 +1,5 @@
 //! Composer layout and UI event bindings.
-use super::{state::SubmitError, Composer};
+use super::Composer;
 use gpui_kit::{component::input::Textarea, *};
 use stonks_ui::{
     components::{Button, ButtonVariant},
@@ -21,11 +21,8 @@ impl Render for Composer {
             .unwrap_or_default();
         let emoji = self.emoji_button(window, cx);
         let composer = cx.entity().downgrade();
-        let mentions = if self.input.read(cx).selected_range().is_empty() {
-            self.mention_popup(window, &theme, cx)
-        } else {
-            None
-        };
+        let input_origin = self.input_origin.clone();
+        let suggestions = self.suggestion_popup(window, &theme, cx);
         div()
             .id("message-composer")
             .flex()
@@ -47,37 +44,11 @@ impl Render for Composer {
                     .text_size(px(theme.font_size_sm))
                     .child(notice)
             }))
-            .children(self.state.error().and_then(|error| match error {
-                SubmitError::Media(error) => {
-                    Some(div().text_color(theme.danger).child(error.clone()))
-                }
-                SubmitError::Send(_) => None,
-            }))
-            .children(self.state.error().and_then(|error| {
-                let SubmitError::Send(error) = error else {
-                    return None;
-                };
-                Some(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(theme.space2))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(theme.danger)
-                                .child(error.to_owned()),
-                        )
-                        .child(
-                            Button::new("composer-retry", theme)
-                                .variant(ButtonVariant::Quiet)
-                                .label(t("common.retry"))
-                                .disabled(!self.can_send())
-                                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-                        ),
-                )
-            }))
+            .children(
+                self.state
+                    .error()
+                    .map(|error| div().text_color(theme.danger).child(error.to_owned())),
+            )
             .children((!names.is_empty()).then(|| {
                 div()
                     .text_size(px(theme.font_size_xs))
@@ -96,7 +67,7 @@ impl Render for Composer {
                     .flex()
                     .flex_col()
                     .relative()
-                    .children(mentions)
+                    .children(suggestions)
                     // Keep the same corners when the reply header makes the surface taller.
                     .rounded(px(COMPOSER_ROW_HEIGHT / 2. + 1.))
                     .border_1()
@@ -221,7 +192,19 @@ impl Render for Composer {
                                                     || self.state.sending_here(),
                                             ),
                                     )
-                                    .children(spelling),
+                                    .children(spelling)
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                input_origin.set(Some(
+                                                    bounds.origin + point(px(0.), px(5.)),
+                                                ))
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    ),
                             )
                             .child(div().w(px(38.)).flex_shrink_0().child(emoji))
                             .child(

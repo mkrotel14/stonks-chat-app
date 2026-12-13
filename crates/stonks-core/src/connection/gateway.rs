@@ -23,6 +23,7 @@ fn gateway_fields(event_type: &str) -> Option<&'static [&'static str]> {
             "id",
             "channel",
             "author",
+            "nonce",
             "content",
             "system",
             "user",
@@ -436,6 +437,7 @@ mod tests {
             "channel": "c1",
             "author": "u1",
             "content": "safe",
+            "nonce": "send-key",
             "backend_only": "not emitted"
         }))
         .unwrap();
@@ -444,7 +446,7 @@ mod tests {
             serde_json::to_value(event).unwrap(),
             json!({
                 "eventType": "Message",
-                "data": {"_id": "m1", "channel": "c1", "author": "u1", "content": "safe"}
+                "data": {"_id": "m1", "channel": "c1", "author": "u1", "content": "safe", "nonce": "send-key"}
             })
         );
 

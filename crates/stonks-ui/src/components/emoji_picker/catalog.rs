@@ -48,9 +48,54 @@ pub fn matches(query: &str, category: &str) -> Vec<usize> {
         })
         .collect()
 }
+/// Return (shortcode, emoji) pairs, with exact aliases before prefix matches.
+/// Skin-tone rows share their base emoji's aliases and remain available in the picker.
+pub fn shortcode_matches(query: &str, limit: usize) -> Vec<(&'static str, &'static str)> {
+    static ALIASES: OnceLock<Vec<(&str, &str)>> = OnceLock::new();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query = query.to_ascii_lowercase();
+    let mut matches: Vec<_> = ALIASES
+        .get_or_init(|| {
+            entries()
+                .iter()
+                .filter_map(|entry| {
+                    // The bundled picker search string is the lowercase label followed by aliases.
+                    let label = entry.label.to_lowercase();
+                    let aliases = entry.search.strip_prefix(&label)?.strip_prefix(' ')?;
+                    Some((aliases, entry.emoji.as_str()))
+                })
+                .collect()
+        })
+        .iter()
+        .filter_map(|&(aliases, emoji)| {
+            let code = aliases
+                .split_ascii_whitespace()
+                .filter(|code| code.starts_with(&query))
+                .min_by_key(|code| (code.len(), *code))?;
+            Some((code, emoji))
+        })
+        .collect();
+    matches.sort_by_key(|&(code, _)| (code.len(), code));
+    matches.truncate(limit);
+    matches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortcode_search_uses_aliases_not_label_words_or_skin_tone_rows() {
+        let eyes = shortcode_matches("Ey", 8);
+        assert!(eyes.contains(&("eyes", "👀")));
+        assert_eq!(shortcode_matches("EYES", 1), [("eyes", "👀")]);
+        assert_eq!(shortcode_matches("thumbsup", 8), [("thumbsup", "👍")]);
+        assert_eq!(shortcode_matches("+1", 8), [("+1", "👍")]);
+        assert!(shortcode_matches("tightly", 8).is_empty());
+        assert!(shortcode_matches("", 8).is_empty());
+    }
+
     #[test]
     fn source_catalog_search_covers_names_shortcodes_tones_and_categories() {
         assert!(entries().len() > 3000);

@@ -26,25 +26,28 @@ pub enum TimelineEvent {
     ActionUiChanged,
     NavigateChannel(String),
     Reply(Box<TimelineMessage>),
+    RetrySend(String),
+    SendAcknowledged(String),
 }
 impl EventEmitter<TimelineEvent> for Timeline {}
+use self::reactions::{ReactionEvent, Reactions};
 use super::media::media_playback::MediaPlayback;
 use super::media::media_player::{self, MediaPlayers, MediaPlayersEvent};
-use self::reactions::{ReactionEvent, Reactions};
 use crate::session::{Session, SessionEvent};
 pub type RevealMedia = Rc<dyn Fn(String, &mut App)>;
 
 mod history;
 mod message_actions;
-mod reactions;
+mod outbox;
 mod presentation;
+mod reactions;
 
 use history::{cache, fetch::HistoryRequest, paging};
 use message_actions::{
     policy::MessageAction,
     surface::{ActionRequest, MessageActionUi},
 };
-use presentation::{author, layout, mentioned_user, navigation, system};
+use presentation::{author, layout, mentioned_user, navigation, send_motion::Flight, system};
 
 /// Millisecond timestamp encoded in the first 48 bits of a ULID (Crockford
 /// base32), matching how the Solid timeline dates messages.
@@ -81,6 +84,8 @@ pub struct Timeline {
     policy: Arc<HttpPolicy>,
     channel_id: Option<String>,
     messages: Vec<TimelineMessage>,
+    outbox: outbox::Outbox,
+    send_flights: HashMap<String, Flight>,
     has_more: bool,
     loading: bool,
     error: Option<String>,
@@ -224,11 +229,20 @@ impl Timeline {
             playback.set_channel(Some(channel.clone()), cx)
         });
         self.channel_id = Some(channel);
+        let outgoing_count = self.outgoing_count();
+        if outgoing_count > 0 {
+            self.list.splice(1..1, outgoing_count);
+        }
         self.reactions.update(cx, |reactions, cx| {
             reactions.set_channel(self.channel_id.clone(), cx)
         });
     }
-    pub fn receive_sent(&mut self, mut message: TimelineMessage, cx: &mut Context<Self>) {
+    fn receive_sent_with_flight(
+        &mut self,
+        mut message: TimelineMessage,
+        flight: Option<Flight>,
+        cx: &mut Context<Self>,
+    ) {
         if self.channel_id.as_ref() != Some(&message.channel_id) || self.jump_target.is_some() {
             return;
         }
@@ -252,16 +266,42 @@ impl Timeline {
                 });
             }
         }
-        self.list.set_follow_mode(FollowMode::Tail);
-        self.pinned_to_bottom = true;
-        if let Err(index) = self
-            .messages
-            .binary_search_by(|old| old.id.cmp(&message.id))
-        {
-            self.messages.insert(index, message);
-            self.list.splice(index + 1..index + 1, 1);
-            cx.notify();
+        self.insert_live_message(message, flight, cx);
+    }
+
+    fn insert_live_message(
+        &mut self,
+        message: TimelineMessage,
+        flight: Option<Flight>,
+        cx: &mut Context<Self>,
+    ) {
+        if !system::is_visible(&message) || self.deleted_messages.contains(&message.id) {
+            return;
         }
+        let Err(index) = self
+            .messages
+            .binary_search_by(|existing| existing.id.cmp(&message.id))
+        else {
+            return;
+        };
+        if layout::within(
+            self.distance_to_latest(),
+            layout::NEAR_BOTTOM_THRESHOLD,
+            self.list.is_following_tail(),
+        ) {
+            self.list.set_follow_mode(FollowMode::Tail);
+            self.pinned_to_bottom = true;
+        }
+        if let Some(flight) = flight.filter(|flight| flight.active(cx.background_executor().now()))
+        {
+            self.send_flights.insert(message.id.clone(), flight);
+        }
+        self.messages.insert(index, message);
+        self.list.splice(index + 1..index + 1, 1);
+        if index + 1 < self.messages.len() {
+            self.list.remeasure_items(index + 2..index + 3);
+        }
+        cx.notify();
     }
     pub fn new(
         session: Entity<Session>,
@@ -382,6 +422,7 @@ impl Timeline {
                 timeline
                     .update(cx, |this, cx| {
                         this.navigation.stop_scroll();
+                        this.cancel_send_motion();
                         if this.action_ui.read(cx).action() == Some(MessageAction::React) {
                             this.clear_action_ui(window, cx);
                         }
@@ -409,11 +450,13 @@ impl Timeline {
             cx.notify();
         });
         let session_observe = cx.observe(&session, |this, session, cx| {
-            if session.read(cx).snapshot.is_none()
-                || this
-                    .channel_id
-                    .as_ref()
-                    .is_some_and(|channel| !session.read(cx).can_view_text_channel(channel))
+            if session.read(cx).snapshot.is_none() {
+                this.clear_outbox(cx);
+                this.clear(cx);
+            } else if this
+                .channel_id
+                .as_ref()
+                .is_some_and(|channel| !session.read(cx).can_view_text_channel(channel))
             {
                 this.clear(cx);
             } else if let Some(channel) = this.channel_id.clone() {
@@ -485,6 +528,8 @@ impl Timeline {
             policy,
             channel_id: None,
             messages: Vec::new(),
+            outbox: Default::default(),
+            send_flights: HashMap::new(),
             has_more: false,
             loading: false,
             error: None,
@@ -541,7 +586,7 @@ impl Timeline {
                         messages: self.messages.clone(),
                         has_more: self.has_more,
                         oldest_cursor: self.oldest_cursor.clone(),
-                        offset: self.list.logical_scroll_top(),
+                        offset: self.history_offset(),
                         tail: self.list.is_following_tail(),
                     },
                 );
@@ -558,7 +603,8 @@ impl Timeline {
             self.messages = cached.messages;
             self.has_more = cached.has_more;
             self.oldest_cursor = cached.oldest_cursor;
-            self.list.reset(self.messages.len() + 1);
+            self.list
+                .reset(self.messages.len() + 1 + self.outgoing_count());
             self.list.set_follow_mode(FollowMode::Tail);
             if !cached.tail {
                 self.list.scroll_to(cached.offset);
@@ -599,6 +645,7 @@ impl Timeline {
         self.pinned_to_bottom = true;
         self.messages.clear();
         self.painted_rows.clear();
+        self.cancel_send_motion();
         self.revealed_spoilers.clear();
         self.has_more = false;
         self.loading = false;
@@ -624,16 +671,13 @@ impl Timeline {
             return;
         }
         let channel = self.channel_id.clone();
+        let nearby = self.can_read_history.then_some(message_id);
         self.reset(cx);
         let Some(channel) = channel else {
             return;
         };
+        self.jump_target = nearby;
         self.activate_channel(channel, cx);
-        if !self.can_read_history {
-            cx.notify();
-            return;
-        }
-        self.jump_target = Some(message_id);
         self.fetch_page(None, cx);
     }
 
@@ -666,6 +710,12 @@ impl Timeline {
                 self.cache.invalidate(channel);
             }
         }
+        let flight = if event.event_type == "Message" {
+            self.acknowledge_gateway_send(&event.data, cx)
+                .and_then(|row| row.flight)
+        } else {
+            None
+        };
         let Some(channel_id) = self.channel_id.clone() else {
             return;
         };
@@ -711,32 +761,7 @@ impl Timeline {
                 else {
                     return;
                 };
-                if !system::is_visible(&message) {
-                    return;
-                }
-                if self.deleted_messages.contains(&message.id) {
-                    return;
-                }
-                let Err(index) = self
-                    .messages
-                    .binary_search_by(|existing| existing.id.cmp(&message.id))
-                else {
-                    return;
-                };
-                if layout::within(
-                    self.distance_to_latest(),
-                    layout::NEAR_BOTTOM_THRESHOLD,
-                    self.list.is_following_tail(),
-                ) {
-                    self.list.set_follow_mode(FollowMode::Tail);
-                    self.pinned_to_bottom = true;
-                }
-                self.messages.insert(index, message);
-                self.list.splice(index + 1..index + 1, 1);
-                if index + 2 < self.list.item_count() {
-                    self.list.remeasure_items(index + 2..index + 3);
-                }
-                cx.notify();
+                self.insert_live_message(message, flight, cx);
             }
             "MessageDelete" | "BulkMessageDelete" => {
                 if event.data.get("channel").and_then(Value::as_str) != Some(channel_id.as_str()) {
@@ -847,7 +872,11 @@ impl Timeline {
         let mut users = HashMap::new();
         let mut members = HashMap::new();
         if let Some(snapshot) = session.snapshot.as_ref() {
-            for user in &snapshot.users {
+            for user in snapshot
+                .users
+                .iter()
+                .chain(std::iter::once(&snapshot.current_user))
+            {
                 if let Ok(value) = serde_json::to_value(user) {
                     users.insert(user.id.clone(), value);
                 }

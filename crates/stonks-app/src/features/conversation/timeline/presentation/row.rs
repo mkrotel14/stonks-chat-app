@@ -20,7 +20,7 @@ use super::super::{
     attachment_url, media_player, message_timestamp, ulid_timestamp_ms, Images, MediaPlayers,
     OpenImage, Reactions, RevealMedia, Timeline, ViewerImage,
 };
-use super::{author, embeds, layout, media, navigation, system};
+use super::{author, embeds, layout, media, navigation, outgoing, send_motion::Flight, system};
 
 pub(super) struct RowRenderer {
     pub(super) theme: Theme,
@@ -28,6 +28,7 @@ pub(super) struct RowRenderer {
     pub(super) channels: Vec<(String, String)>,
     pub(super) roles: Vec<(String, String, Option<String>)>,
     pub(super) author_headers: HashMap<String, author::Header>,
+    pub(super) outgoing_author: outgoing::Author,
     pub(super) on_spoiler_hover: SpoilerHover,
     pub(super) inline_actions: markdown::InlineActions,
     pub(super) inline_media: markdown::InlineMedia,
@@ -52,6 +53,7 @@ impl RowRenderer {
             channels,
             roles,
             author_headers,
+            outgoing_author: _,
             on_spoiler_hover,
             inline_actions,
             inline_media,
@@ -135,6 +137,7 @@ impl RowRenderer {
                 highlighted: (this.navigation.highlighted.as_ref() == Some(&message.id))
                     .then_some(this.navigation.revision),
                 reduced_motion,
+                flight: this.send_flights.get(&message.id),
                 on_image: on_image.clone(),
                 reactions: this.reactions.clone(),
                 add_reaction: this.add_reaction_button(message, theme, cx),
@@ -385,6 +388,7 @@ struct MessageRender<'a> {
     role_icon: Option<Arc<RenderImage>>,
     highlighted: Option<u64>,
     reduced_motion: bool,
+    flight: Option<&'a Flight>,
     on_image: OpenImage,
     reactions: Entity<Reactions>,
     add_reaction: Option<AnyElement>,
@@ -480,6 +484,7 @@ fn message_row(
         role_icon,
         highlighted,
         reduced_motion,
+        flight,
         on_image,
         reactions,
         add_reaction,
@@ -517,7 +522,8 @@ fn message_row(
     if let Some(editor) = editor {
         row = row.child(editor);
     } else if let Some(source) = message.content.as_deref().and_then(selectable_plain_source) {
-        row = row.child(
+        row = row.child(Flight::wrap(
+            flight,
             div()
                 .min_w_0()
                 .text_color(theme.text)
@@ -531,13 +537,15 @@ fn message_row(
                     .selectable(true)
                     .scrollable(false),
                 ),
-        );
+            cx,
+        ));
     } else if let Some(content) = message
         .content
         .as_deref()
         .filter(|content| !content.is_empty())
     {
-        row = row.child(
+        row = row.child(Flight::wrap(
+            flight,
             div()
                 .text_color(if message.system {
                     theme.text_muted
@@ -556,7 +564,8 @@ fn message_row(
                     inline_media,
                     markdown::RenderOptions { compact },
                 )),
-        );
+            cx,
+        ));
     }
     for (index, attachment) in message.attachments.iter().enumerate() {
         let spoiler_key = format!("media-{}-{}", message.id, attachment.id);

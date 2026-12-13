@@ -2,7 +2,11 @@
 //! draft revisions and retry identity; the adapter owns upload and message I/O.
 use super::super::state::Attempt;
 use std::{future::Future, pin::Pin, sync::Arc};
-use stonks_core::messages::models::TimelineMessage;
+use stonks_core::{
+    error::{CommandError, ErrorCode},
+    http::AuthenticatedContext,
+    messages::models::TimelineMessage,
+};
 
 pub struct SendFailure {
     /// Display-safe, localized error (no private paths or credentials).
@@ -10,6 +14,20 @@ pub struct SendFailure {
     /// Ordered, reusable upload IDs for the successfully uploaded file prefix.
     /// Include the incoming prefix. Return it unchanged if nothing was added.
     pub uploaded: Vec<String>,
+    pub rekey: bool,
+}
+
+impl SendFailure {
+    pub fn message_request(error: CommandError, uploaded: Vec<String>) -> Self {
+        Self {
+            rekey: matches!(
+                error.code(),
+                ErrorCode::InvalidInput | ErrorCode::AuthenticationFailed | ErrorCode::NotFound
+            ),
+            message: error.to_string(),
+            uploaded,
+        }
+    }
 }
 
 /// Called on the core runtime for attachment-bearing attempts only. Upload
@@ -18,7 +36,10 @@ pub struct SendFailure {
 /// Return success only after the server confirms and normalizes the message.
 /// Dropping the future on account reset must stop further stages of work.
 pub type AttachmentRoute = Arc<
-    dyn Fn(Attempt) -> Pin<Box<dyn Future<Output = Result<TimelineMessage, SendFailure>> + Send>>
+    dyn Fn(
+            Attempt,
+            AuthenticatedContext,
+        ) -> Pin<Box<dyn Future<Output = Result<TimelineMessage, SendFailure>> + Send>>
         + Send
         + Sync,
 >;
@@ -28,7 +49,7 @@ pub fn core_attachment_route(policy: Arc<stonks_core::http::HttpPolicy>) -> Atta
         messages::{models::SendMessageRequest, service},
         uploads,
     };
-    Arc::new(move |attempt| {
+    Arc::new(move |attempt, account| {
         let policy = policy.clone();
         Box::pin(async move {
             let mut uploaded = attempt.uploaded;
@@ -46,25 +67,39 @@ pub fn core_attachment_route(policy: Arc<stonks_core::http::HttpPolicy>) -> Atta
                     .ok()
                     .and_then(Result::ok)
                     .ok_or_else(|| stonks_ui::i18n::t("messages.attachmentReadFailed"))?;
-                    let result = uploads::upload_attachment(&policy, &path, file.spoiler).await;
+                    let result = uploads::upload_attachment_with_context(
+                        &policy,
+                        &account,
+                        &path,
+                        file.spoiler,
+                    )
+                    .await;
                     drop(dir);
                     uploaded.push(result.map_err(|error| error.to_string())?.id);
                 }
-                service::send_message(
-                    &policy,
-                    SendMessageRequest {
-                        channel_id: attempt.channel,
-                        content: Some(attempt.content),
-                        attachments: uploaded.clone(),
-                        reply_to: attempt.reply_to,
-                        idempotency_key: attempt.key,
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())
+                Ok::<_, String>(())
             }
             .await;
-            result.map_err(|message| SendFailure { message, uploaded })
+            if let Err(message) = result {
+                return Err(SendFailure {
+                    message,
+                    uploaded,
+                    rekey: false,
+                });
+            }
+            service::send_message_with_context(
+                &policy,
+                &account,
+                SendMessageRequest {
+                    channel_id: attempt.channel,
+                    content: Some(attempt.content),
+                    attachments: uploaded.clone(),
+                    reply_to: attempt.reply_to,
+                    idempotency_key: attempt.nonce,
+                },
+            )
+            .await
+            .map_err(|error| SendFailure::message_request(error, uploaded))
         })
     })
 }

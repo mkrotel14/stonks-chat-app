@@ -2,7 +2,8 @@
 use super::{state::ReplyDraft, Composer};
 #[cfg(debug_assertions)]
 use gpui_kit::{component::input::TextareaState, Entity};
-use gpui_kit::{Context, Focusable, Window};
+use gpui_kit::{App, Context, Focusable, Window};
+use std::ops::Range;
 use stonks_core::messages::{models::TimelineMessage, normalize::valid_id};
 use stonks_ui::i18n::t;
 
@@ -13,6 +14,25 @@ impl Composer {
 
     pub(crate) fn shortcut_popup_open(&self) -> bool {
         self.emoji.open || self.picker.is_some()
+    }
+
+    pub(super) fn suggestion_caret(&self, cx: &App) -> Option<usize> {
+        if !self.mentions.open
+            || self.shortcut_popup_open()
+            || self.state.active_channel().is_none()
+            || self.state.sending_here()
+        {
+            return None;
+        }
+        let selection = self.input.read(cx).selected_range();
+        let caret = selection.start;
+        (selection.is_empty()
+            && !self
+                .state
+                .draft_mentions()
+                .iter()
+                .any(|mention| mention.range.start < caret && caret <= mention.range.end))
+        .then_some(caret)
     }
 
     /// Channel navigation keeps drafts. Use `reset` on logout/account changes.
@@ -38,6 +58,10 @@ impl Composer {
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_typing(cx);
         self.requests.clear();
+        self.outbox = Default::default();
+        self.send_account = None;
+        self.input_origin.set(None);
+        cx.emit(super::OutboxEvent::Cleared);
         self.picker = None;
         self.attachment_access = None;
         self.state.reset();
@@ -101,10 +125,23 @@ impl Composer {
     /// Host insertion (mentions, emoji and other plain-text composer actions)
     /// uses the native editor so selection, undo and cursor behavior stay intact.
     pub fn insert_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text(text, None, window, cx);
+    }
+
+    pub(super) fn replace_text(
+        &mut self,
+        text: String,
+        range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.state.active_channel().is_none() || self.state.sending_here() {
             return;
         }
         self.input.update(cx, |input, cx| {
+            if let Some(range) = range {
+                input.set_selected_range(range, cx);
+            }
             input.replace(text, window, cx);
             input.focus(window, cx);
         });

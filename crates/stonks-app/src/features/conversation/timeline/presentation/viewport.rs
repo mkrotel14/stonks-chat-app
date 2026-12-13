@@ -16,7 +16,7 @@ use stonks_ui::{
 
 use super::super::{attachment_url, OpenImage, RevealMedia, Timeline, TimelineEvent};
 use super::row::RowRenderer;
-use super::{author, embeds, layout, media, navigation};
+use super::{author, embeds, layout, media, navigation, outgoing};
 
 impl Timeline {
     pub fn set_insets(&mut self, insets: f32, _cx: &mut Context<Self>) {
@@ -26,7 +26,11 @@ impl Timeline {
         }
     }
     pub(in super::super) fn distance_to_latest(&self) -> Option<f32> {
-        layout::distance_to_latest(&self.list, self.messages.len(), self.composer_inset)
+        layout::distance_to_latest(
+            &self.list,
+            self.list.item_count().saturating_sub(1),
+            self.composer_inset,
+        )
     }
     pub(in super::super) fn focus_message(
         &mut self,
@@ -34,6 +38,7 @@ impl Timeline {
         index: usize,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_send_motion();
         let revision = self.navigation.begin(id);
         let generation = self.generation;
         self.list.pause_following_tail();
@@ -191,10 +196,13 @@ impl Render for Timeline {
             .global::<crate::preferences::NativePreferences>()
             .saved
             .compact_mode;
-        let reduced_motion = cx
-            .global::<crate::preferences::NativePreferences>()
-            .saved
-            .reduced_motion;
+        let reduced_motion = cx.reduce_motion();
+        if reduced_motion {
+            self.cancel_send_motion();
+        } else {
+            let now = cx.background_executor().now();
+            self.send_flights.retain(|_, flight| flight.active(now));
+        }
         if let Some(target) = self.navigation.center_pending.clone() {
             let view = cx.entity().downgrade();
             let generation = self.generation;
@@ -294,6 +302,11 @@ impl Render for Timeline {
             self.author_headers = author_headers.clone();
             self.list.remeasure_items(1..self.list.item_count());
         }
+        let outgoing_author = if self.outgoing_count() > 0 {
+            outgoing::Author::current(self.session.read(cx))
+        } else {
+            outgoing::Author::default()
+        };
         let mut sources = self
             .messages
             .iter()
@@ -380,6 +393,28 @@ impl Render for Timeline {
                 .filter_map(|header| header.role_icon_url.clone())
                 .map(|url| (url, 34)),
         );
+        sources.extend(
+            outgoing_author
+                .avatar_url
+                .iter()
+                .cloned()
+                .map(|url| (url, 80)),
+        );
+        sources.extend(self.outgoing_rows().flat_map(|row| {
+            markdown::custom_emoji_requests(
+                &row.message.content,
+                &format!("outgoing-{}", row.message.key),
+                &HashSet::new(),
+            )
+            .into_iter()
+            .filter_map(|request| {
+                self.reactions
+                    .read(cx)
+                    .resolve_custom(request.id.as_deref(), request.name.as_deref())
+            })
+            .filter_map(|(id, _)| stonks_core::media::file_url(autumn.as_deref(), "emojis", &id))
+            .map(|url| (url, 64))
+        }));
         self.images
             .update(cx, |images, _| images.set_sources("timeline", sources));
         let available_width = (f32::from(window.viewport_size().width) - self.insets).max(1.);
@@ -388,7 +423,7 @@ impl Render for Timeline {
         self.players
             .update(cx, |players, cx| players.retain_keys(&active_keys, cx));
         let mentioned_user = self.mentioned_user_view(theme, cx);
-        if self.messages.is_empty() {
+        if self.messages.is_empty() && self.outgoing_count() == 0 {
             let state = layout::empty_state(
                 self.channel_id.is_some(),
                 self.loading,
@@ -563,6 +598,7 @@ impl Render for Timeline {
             channels,
             roles,
             author_headers,
+            outgoing_author,
             on_spoiler_hover,
             inline_actions,
             inline_media,
@@ -581,6 +617,9 @@ impl Render for Timeline {
                             .history_status(&theme, f32::from(window.viewport_size().width), cx)
                             .into_any_element();
                     }
+                    if let Some(row) = this.outgoing_row(item) {
+                        return renderer.render_outgoing(this, row, cx);
+                    }
                     renderer.render(this, item, cx)
                 })
                 .unwrap_or_else(|_| div().into_any_element())
@@ -594,7 +633,7 @@ impl Render for Timeline {
             .child(rows)
             .when(
                 layout::jump_visible(
-                    self.messages.len(),
+                    self.list.item_count().saturating_sub(1),
                     self.jump_target.is_some(),
                     self.pinned_to_bottom,
                 ),
