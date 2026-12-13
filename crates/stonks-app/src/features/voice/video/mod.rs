@@ -1,6 +1,9 @@
 pub(super) mod viewer;
 
-use super::{Voice, VoicePhase};
+use super::{
+    window_open::{close_window, PendingWindow},
+    Voice, VoicePhase,
+};
 use gpui_kit::*;
 use stonks_core::voice::{VideoFrame, VoiceSession};
 use tokio::sync::{mpsc, watch};
@@ -17,6 +20,13 @@ pub(super) struct View {
     feed: viewer::FrameFeed,
     audio_present: watch::Sender<bool>,
     retry: mpsc::Receiver<()>,
+}
+
+pub(super) struct PendingViewer {
+    participant: String,
+    kind: Kind,
+    generation: u64,
+    open: PendingWindow,
 }
 
 pub(super) struct OpenViewer {
@@ -44,6 +54,14 @@ impl Voice {
         if !self.can_view_video(channel) {
             return;
         }
+        if self
+            .pending_viewer
+            .as_ref()
+            .is_some_and(|v| v.participant == participant && v.kind == kind)
+        {
+            return;
+        }
+        self.cancel_pending_viewer(cx);
         if let Some(viewer) = self
             .viewer
             .as_ref()
@@ -60,6 +78,10 @@ impl Voice {
         self.viewer_generation += 1;
         let generation = self.viewer_generation;
         let voice = cx.weak_entity();
+        let closing_voice = voice.clone();
+        let commands = self.call.as_ref().unwrap().video.clone();
+        let channel = channel.to_owned();
+        let target = participant.to_owned();
         let display = window.display(cx).map(|display| display.id());
         let (audio_present, audio_rx) = watch::channel(false);
         let audio = (kind == Kind::Screen).then(|| {
@@ -69,20 +91,30 @@ impl Voice {
                 audio_rx,
                 self.listening.gains.screen_listening_gain(participant),
                 move |gain, cx| {
-                    let _ = voice.update(cx, |voice, cx| voice.set_screen_gain(&id, gain, cx));
+                    let _ = voice.update(cx, |voice, cx| {
+                        if voice
+                            .viewer
+                            .as_ref()
+                            .is_some_and(|v| v.generation == generation)
+                        {
+                            voice.set_screen_gain(&id, gain, cx);
+                        }
+                    });
                 },
             )
         });
         let (retry_view, retry) = mpsc::channel(1);
-        let opened = viewer::open(
+        let (feed, frames) = viewer::FrameFeed::channel();
+        let open = viewer::open(
             name.to_owned().into(),
             display,
+            frames,
             audio,
             move || {
                 let _ = retry_view.try_send(());
             },
             move |cx| {
-                let _ = voice.update(cx, |voice, cx| {
+                let _ = closing_voice.update(cx, |voice, cx| {
                     if voice
                         .viewer
                         .as_ref()
@@ -93,38 +125,88 @@ impl Voice {
                     }
                 });
             },
+            move |result, cx| {
+                let view = View {
+                    participant: target,
+                    kind,
+                    feed,
+                    audio_present,
+                    retry,
+                };
+                voice
+                    .update(cx, |voice, cx| {
+                        voice.finish_viewer(generation, &channel, &commands, result, view, cx)
+                    })
+                    .unwrap_or(false)
+            },
             cx,
         );
-        let (handle, feed) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                eprintln!("voice video viewer: {error}");
-                return;
-            }
-        };
-        self.close_viewer(cx);
-        self.viewer = Some(OpenViewer {
+        self.pending_viewer = Some(PendingViewer {
             participant: participant.into(),
             kind,
             generation,
-            handle,
+            open,
         });
-        if let Some(call) = &self.call {
-            let _ = call.video.send(View {
-                participant: participant.into(),
-                kind,
-                feed,
-                audio_present,
-                retry,
-            });
+    }
+
+    fn finish_viewer(
+        &mut self,
+        generation: u64,
+        channel: &str,
+        commands: &mpsc::UnboundedSender<View>,
+        result: gpui_kit::Result<AnyWindowHandle>,
+        view: View,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .pending_viewer
+            .as_ref()
+            .is_some_and(|v| v.generation == generation)
+        {
+            return false;
+        }
+        self.pending_viewer = None;
+        if !self.can_view_video(channel)
+            || !self
+                .call
+                .as_ref()
+                .is_some_and(|call| call.video.same_channel(commands))
+        {
+            return false;
+        }
+        let handle = match result {
+            Ok(handle) => handle,
+            Err(error) => {
+                eprintln!("voice video viewer: {error}");
+                return false;
+            }
+        };
+        let opened = OpenViewer {
+            participant: view.participant.clone(),
+            kind: view.kind,
+            generation,
+            handle,
+        };
+        if handle.update(cx, |_, _, _| ()).is_err() || commands.send(view).is_err() {
+            return false;
+        }
+        if let Some(old) = self.viewer.replace(opened) {
+            close_window(old.handle, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn cancel_pending_viewer(&mut self, cx: &mut App) {
+        if let Some(pending) = self.pending_viewer.take() {
+            pending.open.cancel(|handle| close_window(handle, cx));
         }
     }
 
-    pub(super) fn close_viewer(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_viewer(&mut self, cx: &mut App) {
+        self.cancel_pending_viewer(cx);
         if let Some(viewer) = self.viewer.take() {
-            let _ = viewer
-                .handle
-                .update(cx, |_, window, _| window.remove_window());
+            close_window(viewer.handle, cx);
         }
     }
 }

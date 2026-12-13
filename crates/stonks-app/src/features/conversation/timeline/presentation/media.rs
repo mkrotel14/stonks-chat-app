@@ -4,7 +4,7 @@ use super::super::{OpenImage, ViewerImage};
 use super::embeds;
 use gpui_kit::{canvas, App, Canvas, ClickEvent, ObjectFit, RenderImage, Styled, Window};
 use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc};
-use stonks_core::messages::models::TimelineMessage;
+use stonks_core::messages::models::{TimelineAttachment, TimelineEmbed, TimelineMessage};
 
 pub(super) fn thumbnail_opening(
     target: Option<ViewerImage>,
@@ -51,7 +51,110 @@ pub(super) fn thumbnail_opening(
     (probe, activate)
 }
 
-pub(super) fn playable_keys(
+#[derive(Default)]
+pub(super) struct PlayableKeys {
+    saved: Option<(PlayableInputs, Rc<HashSet<String>>)>,
+}
+
+struct PlayableInputs {
+    messages: Vec<PlayableMessage>,
+    display_embeds: bool,
+    revealed: HashSet<String>,
+}
+
+// Only retain fields that affect player keys, not whole messages or poster URLs.
+struct PlayableMessage {
+    id: String,
+    content: Option<String>,
+    attachments: Vec<(String, bool, bool)>,
+    embeds: Vec<(bool, Option<String>)>,
+}
+
+fn attachment_input(file: &TimelineAttachment) -> (&str, bool, bool) {
+    (
+        &file.id,
+        file.filename.starts_with("SPOILER_"),
+        matches!(file.kind.as_str(), "Audio" | "Video")
+            && (file.original_url.is_some() || file.url.is_some()),
+    )
+}
+
+fn embed_input(embed: &TimelineEmbed) -> (bool, Option<&str>) {
+    (embed.kind != "None", embed.url.as_deref())
+}
+
+impl PlayableMessage {
+    fn new(message: &TimelineMessage) -> Self {
+        Self {
+            id: message.id.clone(),
+            content: message.content.clone(),
+            attachments: message
+                .attachments
+                .iter()
+                .map(attachment_input)
+                .map(|(id, spoiler, playable)| (id.to_owned(), spoiler, playable))
+                .collect(),
+            embeds: message
+                .embeds
+                .iter()
+                .map(embed_input)
+                .map(|(visible, url)| (visible, url.map(str::to_owned)))
+                .collect(),
+        }
+    }
+
+    fn matches(&self, message: &TimelineMessage) -> bool {
+        self.id == message.id
+            && self.content == message.content
+            && self
+                .attachments
+                .iter()
+                .map(|(id, spoiler, playable)| (id.as_str(), *spoiler, *playable))
+                .eq(message.attachments.iter().map(attachment_input))
+            && self
+                .embeds
+                .iter()
+                .map(|(visible, url)| (*visible, url.as_deref()))
+                .eq(message.embeds.iter().map(embed_input))
+    }
+}
+
+impl PlayableKeys {
+    pub(super) fn update(
+        &mut self,
+        messages: &[TimelineMessage],
+        display_embeds: bool,
+        revealed: &HashSet<String>,
+    ) -> Rc<HashSet<String>> {
+        // Inline text spoilers use markdown run keys, not attachment keys.
+        let revealed = revealed.iter().filter(|key| key.starts_with("media-"));
+        if let Some((inputs, keys)) = &self.saved {
+            if inputs.display_embeds == display_embeds
+                && inputs.messages.len() == messages.len()
+                && revealed.clone().try_fold(0, |count, key| {
+                    inputs.revealed.contains(key).then_some(count + 1)
+                }) == Some(inputs.revealed.len())
+                && inputs
+                    .messages
+                    .iter()
+                    .zip(messages)
+                    .all(|(previous, message)| previous.matches(message))
+            {
+                return keys.clone();
+            }
+        }
+        let inputs = PlayableInputs {
+            messages: messages.iter().map(PlayableMessage::new).collect(),
+            display_embeds,
+            revealed: revealed.cloned().collect(),
+        };
+        let keys = Rc::new(playable_keys(messages, display_embeds, &inputs.revealed));
+        self.saved = Some((inputs, keys.clone()));
+        keys
+    }
+}
+
+fn playable_keys(
     messages: &[TimelineMessage],
     display_embeds: bool,
     revealed: &HashSet<String>,
@@ -62,24 +165,21 @@ pub(super) fn playable_keys(
             let attachments = message
                 .attachments
                 .iter()
-                .filter(|file| {
-                    (!file.filename.starts_with("SPOILER_")
-                        || revealed.contains(&format!("media-{}-{}", message.id, file.id)))
-                        && matches!(file.kind.as_str(), "Audio" | "Video")
-                        && file
-                            .original_url
-                            .as_deref()
-                            .or(file.url.as_deref())
-                            .is_some()
+                .map(attachment_input)
+                .filter(|(id, spoiler, playable)| {
+                    *playable
+                        && (!spoiler || revealed.contains(&format!("media-{}-{id}", message.id)))
                 })
-                .map(|file| format!("{}-attachment-{}", message.id, file.id));
+                .map(|(id, _, _)| format!("{}-attachment-{id}", message.id));
 
-            let duplicate = message.embeds.iter().any(|embed| {
-                embed.kind != "None"
-                    && embed.url.as_deref() == message.content.as_deref().map(str::trim)
-            });
             let content = (display_embeds
-                && !duplicate
+                && !message
+                    .embeds
+                    .iter()
+                    .map(embed_input)
+                    .any(|(visible, url)| {
+                        visible && url == message.content.as_deref().map(str::trim)
+                    })
                 && embeds::content_playable(message.content.as_deref()))
             .then(|| format!("{}-content", message.id));
             attachments.chain(content)
@@ -123,6 +223,65 @@ mod tests {
             system_finished_at: None,
         }
     }
+    #[test]
+    fn playable_cache_reuses_keys_until_their_inputs_change() {
+        let mut cache = PlayableKeys::default();
+        let mut history = vec![message()];
+        let mut revealed = HashSet::new();
+        let original = cache.update(&history, true, &revealed);
+        assert_eq!(original.len(), 2);
+        history[0].pinned = true;
+        revealed.insert("message.0".into());
+        assert!(Rc::ptr_eq(
+            &original,
+            &cache.update(&history, true, &revealed)
+        ));
+
+        let no_embeds = cache.update(&history, false, &revealed);
+        assert_eq!(
+            *no_embeds,
+            HashSet::from(["message-attachment-audio".into()])
+        );
+        history[0].attachments[0].filename = "SPOILER_sound.mp3".into();
+        assert!(cache.update(&history, false, &revealed).is_empty());
+        revealed.insert("media-message-audio".into());
+        assert_eq!(*cache.update(&history, false, &revealed), *no_embeds);
+        revealed.remove("media-message-audio");
+        assert!(cache.update(&history, false, &revealed).is_empty());
+
+        assert!(cache
+            .update(&history, true, &revealed)
+            .contains("message-content"));
+        // MessageAppend can suppress an inline player without changing the message
+        // count, id, or content. Removing the embed restores the playable key.
+        let embed_url = history[0].content.clone();
+        history[0].embeds.push(TimelineEmbed {
+            kind: "Video".into(),
+            title: None,
+            description: None,
+            url: embed_url,
+            site_name: None,
+            image_url: None,
+            video_url: None,
+            icon_url: None,
+            special_type: None,
+            special_id: None,
+        });
+        assert!(cache.update(&history, true, &revealed).is_empty());
+        history[0].embeds.clear();
+        assert!(cache
+            .update(&history, true, &revealed)
+            .contains("message-content"));
+        history[0].content = Some("edited".into());
+        assert!(cache.update(&history, true, &revealed).is_empty());
+        history[0] = message();
+        history[0].id = "replacement".into();
+        assert!(cache
+            .update(&history, true, &revealed)
+            .contains("replacement-content"));
+        assert!(cache.update(&[], true, &revealed).is_empty());
+    }
+
     #[test]
     fn deletion_edits_and_embed_preferences_release_hidden_players() {
         let mut item = message();

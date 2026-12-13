@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "gpui-pre-wgpu"
-version = "0.3.12"
+version = "0.3.16"
 build = false
 publish = true
 autolib = false
@@ -20,7 +20,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Zed's `gpui_wgpu` crate (gpui-pre snapshot of zed@d2a4fb6)"
+description = "Zed's `gpui_wgpu` crate (gpui-pre snapshot of zed@344bcda)"
 readme = false
 license = "Apache-2.0"
 repository = "https://github.com/zed-industries/zed"
@@ -29,7 +29,7 @@ resolver = "2"
 [package.metadata.gpui-pre]
 zed-crate = "gpui_wgpu"
 zed-version = "0.1.0"
-zed-rev = "d2a4fb6ded7c470be25d1541281da3882495b65b"
+zed-rev = "344bcda06a42124147911e689684d48a8853ef6b"
 
 [features]
 bench-support = [
@@ -63,10 +63,6 @@ version = "1.0.86"
 [dependencies.bytemuck]
 version = "1"
 
-[dependencies.collections]
-version = "=0.3.12"
-package = "gpui-pre-collections"
-
 [dependencies.cosmic-text]
 version = "0.19.0"
 
@@ -80,12 +76,12 @@ default-features = false
 package = "zed-font-kit"
 
 [dependencies.gpui]
-version = "=0.3.12"
+version = "=0.3.16"
 default-features = false
 package = "gpui-pre"
 
 [dependencies.gpui_util]
-version = "=0.3.12"
+version = "=0.3.16"
 package = "gpui-pre-util"
 
 [dependencies.image]
@@ -137,6 +133,9 @@ features = [
 [dependencies.swash]
 version = "0.2.6"
 
+[dependencies.ttf-parser]
+version = "0.25"
+
 [dependencies.unicode-bidi]
 version = "0.3.18"
 features = ["hardcoded-data"]
@@ -163,6 +162,9 @@ version = "30.0.1"
 default-features = true
 package = "wgpu"
 
+[target.'cfg(target_family = "wasm")'.dependencies.js-sys]
+version = "0.3"
+
 [target.'cfg(target_family = "wasm")'.dependencies.web-sys]
 version = "0.3"
 features = ["HtmlCanvasElement"]
@@ -172,6 +174,9 @@ version = "30.0.1"
 features = ["webgl"]
 default-features = false
 package = "wgpu"
+
+[lints.cargo]
+unused_dependencies = "allow"
 
 [lints.clippy]
 dbg_macro = "deny"

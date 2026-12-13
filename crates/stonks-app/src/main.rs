@@ -73,7 +73,7 @@ fn main() -> std::process::ExitCode {
                 eprintln!("preferences: saved preferences unavailable: {error:?}");
             }
             preferences.install(cx);
-            startup.set(launch.run(cx));
+            launch.run(cx, move || startup.set(true));
         });
     if opened.get() {
         ExitCode::SUCCESS

@@ -248,6 +248,7 @@ mod tests {
                     narrow: true,
                     progress: 1.,
                 };
+                self.0.borrow_mut().clear();
                 let measure = |height: f32| {
                     let centers = self.0.clone();
                     canvas(
@@ -270,17 +271,24 @@ mod tests {
         }
 
         platform::headless().run(|cx| {
-            let centers = Rc::new(RefCell::new(Vec::new()));
-            cx.open_window(WindowOptions::default(), |_, cx| {
-                cx.new(|_| HeaderLayout(centers.clone()))
+            let open = cx.open_window(WindowOptions::default(), |_, cx| {
+                cx.new(|_| HeaderLayout(Rc::default()))
+            });
+            cx.spawn(async move |cx| {
+                let opened = open.await;
+                cx.update(|cx| cx.quit());
+                opened
+                    .unwrap()
+                    .update(cx, |layout, _, _| {
+                        let centers = layout.0.borrow();
+                        assert_eq!(centers.len(), 3);
+                        assert!(centers
+                            .iter()
+                            .all(|center| (*center - centers[1]).abs() <= px(0.5)));
+                    })
+                    .unwrap();
             })
-            .unwrap();
-            let centers = centers.borrow();
-            assert_eq!(centers.len(), 3);
-            assert!(centers
-                .iter()
-                .all(|center| (*center - centers[1]).abs() <= px(0.5)));
-            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+            .detach();
         });
     }
 

@@ -105,19 +105,22 @@ fn main() {
         .unwrap_or_else(|| image.clone());
     gpui_kit::application().run(move |cx| {
         fonts::register(cx);
-        cx.open_window(
+        let open = cx.open_window(
             WindowOptions {
                 app_id: Some("stonks-media-preview".into()),
                 ..Default::default()
             },
-            |_, cx| {
+            move |_, cx| {
                 cx.new(|_| Preview {
                     image,
                     avatar: avatar_image,
                 })
             },
-        )
-        .expect("media preview window");
-        cx.activate(true);
+        );
+        cx.spawn(async move |cx| {
+            open.await.expect("media preview window");
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
 }

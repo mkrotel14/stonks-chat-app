@@ -1,7 +1,6 @@
 //! Rendering and interactions for a measured timeline message row.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::{collections::HashSet, rc::Rc, sync::Arc};
 
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::FluentBuilder;
@@ -20,14 +19,13 @@ use super::super::{
     attachment_url, media_player, message_timestamp, ulid_timestamp_ms, Images, MediaPlayers,
     OpenImage, Reactions, RevealMedia, Timeline, ViewerImage,
 };
-use super::{author, embeds, layout, media, navigation, outgoing, send_motion::Flight, system};
+use super::{
+    author, embeds, layout, media, navigation, outgoing, projections, send_motion::Flight, system,
+};
 
 pub(super) struct RowRenderer {
     pub(super) theme: Theme,
-    pub(super) users: Vec<(String, String)>,
-    pub(super) channels: Vec<(String, String)>,
-    pub(super) roles: Vec<(String, String, Option<String>)>,
-    pub(super) author_headers: HashMap<String, author::Header>,
+    pub(super) metadata: Rc<projections::Metadata>,
     pub(super) outgoing_author: outgoing::Author,
     pub(super) on_spoiler_hover: SpoilerHover,
     pub(super) inline_actions: markdown::InlineActions,
@@ -49,10 +47,7 @@ impl RowRenderer {
     ) -> AnyElement {
         let Self {
             theme,
-            users,
-            channels,
-            roles,
-            author_headers,
+            metadata,
             outgoing_author: _,
             on_spoiler_hover,
             inline_actions,
@@ -75,11 +70,7 @@ impl RowRenderer {
         let Some(message) = this.messages.get(index) else {
             return div().into_any_element();
         };
-        let mentions = MentionContext {
-            users: users,
-            channels: channels,
-            roles: roles,
-        };
+        let mentions = metadata.mentions();
         let header = index == 0 || {
             let previous = &this.messages[index - 1];
             !layout::grouped(
@@ -94,7 +85,8 @@ impl RowRenderer {
         let avatar = this.images.update(cx, |images, cx| {
             images.get(message.author_avatar_url.as_deref(), 80, cx)
         });
-        let author = author_headers
+        let author = metadata
+            .author_headers
             .get(&message.author_id)
             .cloned()
             .unwrap_or_default();

@@ -7,8 +7,11 @@ mod instance;
 mod startup;
 #[cfg(target_os = "linux")]
 mod tray;
+#[cfg(target_os = "linux")]
+mod tray_hyprland;
 #[cfg(target_os = "windows")]
 pub(crate) mod tray_windows;
+mod window_slot;
 mod window_state;
 
 pub(crate) use deep_links::DeepLink;
@@ -16,8 +19,8 @@ pub(crate) use startup::{set_start_with_computer, starts_with_computer};
 
 use crate::features::app::AppView;
 use gpui_kit::{
-    px, size, AnyWindowHandle, App, AppContext, Global, QuitMode, Styled, TitlebarOptions, Window,
-    WindowDecorations, WindowOptions,
+    px, size, AnyWindowHandle, App, AppContext, Global, QuitMode, Styled, Task, TitlebarOptions,
+    Window, WindowDecorations, WindowOptions,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -27,6 +30,7 @@ use std::{
     rc::Rc,
     time::Duration,
 };
+use window_slot::MainWindow;
 
 fn update_blocks_close(cx: &App) -> bool {
     crate::features::app::updater::Updater::shared(cx).is_some_and(|updater| {
@@ -100,9 +104,18 @@ pub(crate) fn main_window_controls(
 ) -> Option<gpui_kit::Div> {
     uses_main_client_chrome(window).then(|| {
         stonks_ui::components::window_controls_with_close(theme, window, |_, window, cx| {
-            if !update_blocks_close(cx) {
-                window.remove_window();
+            if update_blocks_close(cx) {
+                return;
             }
+            #[cfg(target_os = "linux")]
+            if cx
+                .try_global::<DesktopLifecycle>()
+                .and_then(|desktop| desktop.0.upgrade())
+                .is_some_and(|desktop| desktop.hide_to_tray(window, cx))
+            {
+                return;
+            }
+            window.remove_window();
         })
     })
 }
@@ -171,7 +184,8 @@ impl Launch {
         }))
     }
 
-    pub(crate) fn run(self, cx: &mut App) -> bool {
+    /// `on_opened` records a successful first open, not just a queued request.
+    pub(crate) fn run(self, cx: &mut App, on_opened: impl FnOnce() + 'static) {
         let state = window_state::WindowState::load(cx, self.persist);
         let start_minimized = should_start_minimized(
             cx.global::<crate::preferences::NativePreferences>()
@@ -188,14 +202,19 @@ impl Launch {
             explorer_layout,
             minimize_on_start: Cell::new(start_minimized),
             state: RefCell::new(state),
-            window: Cell::new(None),
+            window: Cell::new(MainWindow::Closed),
+            open_task: RefCell::new(None),
+            poll_task: RefCell::new(None),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             hidden: Cell::new(false),
             #[cfg(target_os = "linux")]
             tray: RefCell::new(None),
+            #[cfg(target_os = "linux")]
+            hyprland_visibility: tray_hyprland::Visibility::start(cx.compositor_name()),
             #[cfg(target_os = "windows")]
             windows_tray: RefCell::new(None),
         });
-        lifecycle.run(cx)
+        lifecycle.run(cx, on_opened);
     }
 }
 
@@ -204,13 +223,23 @@ struct Lifecycle {
     minimize_on_start: Cell<bool>,
     instance: Option<instance::Instance>,
     state: RefCell<window_state::WindowState>,
-    window: Cell<Option<AnyWindowHandle>>,
+    window: Cell<MainWindow<AnyWindowHandle>>,
+    open_task: RefCell<Option<Task<()>>>,
+    poll_task: RefCell<Option<Task<()>>>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     hidden: Cell<bool>,
     #[cfg(target_os = "linux")]
     tray: RefCell<Option<tray::Tray>>,
+    #[cfg(target_os = "linux")]
+    hyprland_visibility: Option<tray_hyprland::Visibility>,
     #[cfg(target_os = "windows")]
     windows_tray: RefCell<Option<tray_windows::Tray>>,
 }
+
+#[cfg(target_os = "linux")]
+struct DesktopLifecycle(std::rc::Weak<Lifecycle>);
+#[cfg(target_os = "linux")]
+impl Global for DesktopLifecycle {}
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn tray_enabled(cx: &App) -> bool {
@@ -230,15 +259,17 @@ impl Lifecycle {
         }
     }
 
-    fn tray_available(&self, _cx: &App) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn tray_available(&self, cx: &App) -> bool {
+        if !tray_enabled(cx) {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         {
-            tray_enabled(_cx)
-                && self
-                    .tray
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(tray::Tray::available)
+            self.tray
+                .borrow()
+                .as_ref()
+                .is_some_and(tray::Tray::available)
         }
         #[cfg(target_os = "windows")]
         {
@@ -247,10 +278,6 @@ impl Lifecycle {
                 .as_ref()
                 .is_some_and(tray_windows::Tray::available)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            false
-        }
     }
 
     fn flush(&self) {
@@ -258,7 +285,13 @@ impl Lifecycle {
         self.explorer_layout.flush();
     }
 
-    fn open(self: &Rc<Self>, cx: &mut App) -> bool {
+    fn open(self: &Rc<Self>, cx: &mut App, on_opened: impl FnOnce() + 'static) {
+        let mut state = self.window.get();
+        if !state.begin_open() {
+            return;
+        }
+        self.window.set(state);
+
         let minimized = self.minimize_on_start.get();
         let bounds = self.state.borrow().bounds(cx);
         let options = WindowOptions {
@@ -276,33 +309,63 @@ impl Lifecycle {
             focus: !minimized,
             ..Default::default()
         };
-        // A recreated window needs a fresh view tree: AppView and its children
-        // bind subscriptions, focus and window tasks to their original handle.
-        // Authentication and geometry restore from disk, not transient UI state.
-        match gpui_kit::open_window(options, cx, |window, cx| {
-            self.attach_window(window, cx);
-            cx.new(|cx| AppView::new(window, cx))
-        }) {
-            Ok((window, _)) => {
-                self.window.set(Some(window));
-                self.hidden.set(false);
-                cx.set_quit_mode(QuitMode::LastWindowClosed);
-                if !minimized {
-                    cx.activate(true);
+        // The app view tree is bound to this window for the whole live session.
+        let lifecycle = Rc::downgrade(self);
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            let lifecycle = lifecycle
+                .upgrade()
+                .expect("desktop owns its window request");
+            // GPUI has created the native window. Publish its handle before the
+            // first draw so a close can be recognized before the task resolves.
+            let handle = window.window_handle();
+            let mut state = lifecycle.window.get();
+            let _hide_requested = state.finish_open(handle);
+            lifecycle.window.set(state);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            lifecycle.hidden.set(false);
+            cx.set_quit_mode(QuitMode::LastWindowClosed);
+
+            let activate = !lifecycle.minimize_on_start.get();
+            lifecycle.attach_window(window, cx);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let lifecycle = Rc::downgrade(&lifecycle);
+            // Run after GPUI has inserted the window and drawn its first frame.
+            cx.defer(move |cx| {
+                on_opened();
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                if let Some(lifecycle) = lifecycle.upgrade().filter(|lifecycle| {
+                    _hide_requested && lifecycle.window.get().handle() == Some(handle)
+                }) {
+                    if lifecycle.hide(cx) {
+                        return;
+                    }
                 }
-                true
-            }
-            Err(error) => {
-                // Do not leave a windowless primary consuming launcher activations.
-                eprintln!("Could not open the Stonks window: {error}");
-                // Linux starts its event loop after the launch callback returns.
-                cx.spawn(async move |cx| {
-                    cx.update(|cx| cx.quit());
-                })
-                .detach();
-                false
-            }
-        }
+                if activate {
+                    cx.activate(true);
+                    if minimized {
+                        // A launcher/tray activation superseded the original unfocused request.
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    }
+                }
+            });
+            cx.new(|cx| AppView::new(window, cx))
+        });
+        let lifecycle = Rc::downgrade(self);
+        self.open_task.replace(Some(cx.spawn(async move |cx| {
+            let result = opening.await;
+            let Some(lifecycle) = lifecycle.upgrade() else {
+                return;
+            };
+            lifecycle.open_task.borrow_mut().take();
+            cx.update(move |cx| {
+                if let Err(error) = result {
+                    lifecycle.window.set(MainWindow::Closed);
+                    // Do not leave a windowless primary consuming launcher activations.
+                    eprintln!("Could not open the Stonks window: {error}");
+                    cx.quit();
+                }
+            });
+        })));
     }
 
     fn attach_window(self: &Rc<Self>, window: &Window, cx: &App) {
@@ -323,88 +386,121 @@ impl Lifecycle {
                 return false;
             }
             if let Some(lifecycle) = lifecycle.upgrade() {
-                lifecycle.state.borrow_mut().capture(window.window_bounds());
-                #[cfg(target_os = "windows")]
-                if tray_enabled(_cx)
-                    && lifecycle.tray_available(_cx)
-                    && lifecycle.hide_windows(window)
-                {
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                if lifecycle.hide_to_tray(window, _cx) {
                     return false;
                 }
+                lifecycle.state.borrow_mut().capture(window.window_bounds());
             }
             true
         });
     }
 
-    #[cfg(target_os = "windows")]
-    fn hide_windows(&self, window: &Window) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn hide_to_tray(&self, window: &Window, cx: &App) -> bool {
+        if !self.tray_available(cx) {
+            return false;
+        }
         if !self.hidden.get() {
             self.state.borrow_mut().capture(window.window_bounds());
-            if !tray_windows::set_visible(window, false) {
-                return false;
-            }
-            self.hidden.set(true);
-            self.flush();
         }
+        #[cfg(target_os = "linux")]
+        if let Some(visibility) = &self.hyprland_visibility {
+            visibility.set(false);
+        } else {
+            // Minimize without dropping the window-bound voice and chat state.
+            window.minimize_window();
+        }
+        #[cfg(target_os = "windows")]
+        if !self.hidden.get() && !tray_windows::set_visible(window, false) {
+            return false;
+        }
+        self.hidden.set(true);
+        self.flush();
         true
     }
 
-    fn show(self: &Rc<Self>, cx: &mut App) {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn hide(&self, cx: &mut App) -> bool {
+        if !self.tray_available(cx) || update_blocks_close(cx) {
+            return false;
+        }
+        let mut state = self.window.get();
+        if let Some(handle) = state.handle() {
+            handle
+                .update(cx, |_, window, cx| self.hide_to_tray(window, cx))
+                .unwrap_or(false)
+        } else {
+            state.request_visibility(false);
+            self.window.set(state);
+            false
+        }
+    }
+
+    fn show(&self, cx: &mut App) {
         self.minimize_on_start.set(false);
-        if let Some(handle) = self.window.get() {
+        let mut state = self.window.get();
+        state.request_visibility(true);
+        self.window.set(state);
+        if let Some(handle) = state.handle() {
             let _ = handle.update(cx, |_, window, _| {
+                #[cfg(target_os = "linux")]
+                {
+                    self.hidden.set(false);
+                    if let Some(visibility) = &self.hyprland_visibility {
+                        visibility.set(true);
+                        return;
+                    }
+                }
                 #[cfg(target_os = "windows")]
                 if tray_windows::set_visible(window, true) {
                     self.hidden.set(false);
                 }
                 window.activate_window();
             });
-        } else if self.hidden.replace(false) {
-            self.open(cx);
         }
     }
 
-    fn run(self: Rc<Self>, cx: &mut App) -> bool {
+    fn quit(&self, cx: &App) {
+        self.open_task.borrow_mut().take();
+        cx.quit();
+    }
+
+    fn run(self: Rc<Self>, cx: &mut App, on_opened: impl FnOnce() + 'static) {
+        #[cfg(target_os = "linux")]
+        cx.set_global(DesktopLifecycle(Rc::downgrade(&self)));
         let lifecycle = Rc::downgrade(&self);
-        cx.on_window_closed(move |cx, id| {
+        cx.on_window_closed(move |_, id| {
             let Some(lifecycle) = lifecycle.upgrade() else {
                 return;
             };
-            if lifecycle
-                .window
-                .get()
-                .is_none_or(|window| window.window_id() != id)
-            {
+            // A true close ends this window's session; tray hiding never gets here.
+            let mut state = lifecycle.window.get();
+            if !state.close(|window| window.window_id() == id) {
                 return;
             }
-            lifecycle.window.set(None);
+            lifecycle.window.set(state);
             lifecycle.minimize_on_start.set(false);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            lifecycle.hidden.set(false);
             lifecycle.flush();
-            // This observer also covers app chrome calling remove_window(), and
-            // runs before GPUI applies its last-window quit policy.
-            #[cfg(target_os = "windows")]
-            let keep_running = tray_enabled(cx);
-            #[cfg(not(target_os = "windows"))]
-            let keep_running = true;
-            if keep_running && lifecycle.tray_available(cx) {
-                lifecycle.hidden.set(true);
-                cx.set_quit_mode(QuitMode::Explicit);
-            }
         })
         .detach();
-        let lifecycle = Rc::downgrade(&self);
+        // Keep the lifecycle alive for the app, not for the lifetime of any window.
+        let lifecycle = self.clone();
         cx.on_app_quit(move |_| {
-            if let Some(lifecycle) = lifecycle.upgrade() {
-                lifecycle.flush();
-                #[cfg(target_os = "windows")]
-                lifecycle.windows_tray.borrow_mut().take();
-            }
+            lifecycle.open_task.borrow_mut().take();
+            lifecycle.poll_task.borrow_mut().take();
+            lifecycle.flush();
+            #[cfg(target_os = "linux")]
+            lifecycle.tray.borrow_mut().take();
+            #[cfg(target_os = "windows")]
+            lifecycle.windows_tray.borrow_mut().take();
             std::future::ready(())
         })
         .detach();
-        if !self.open(cx) {
-            return false;
-        }
+        cx.set_quit_mode(QuitMode::Explicit);
+        self.open(cx, on_opened);
         #[cfg(target_os = "linux")]
         self.sync_tray(cx);
         #[cfg(target_os = "windows")]
@@ -412,20 +508,24 @@ impl Lifecycle {
             Ok(tray) => *self.windows_tray.borrow_mut() = Some(tray),
             Err(error) => eprintln!("Windows tray unavailable: {error}"),
         }
-        // App-owned, not tied to a window: launcher and tray still work while hidden.
-        cx.spawn(async move |cx| {
+        // Launches can arrive while the main window is opening or in the tray.
+        let lifecycle = Rc::downgrade(&self);
+        self.poll_task.replace(Some(cx.spawn(async move |cx| {
             let mut ticks = 0;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
+                let Some(this) = lifecycle.upgrade() else {
+                    break;
+                };
                 if !cx.update(|cx| {
                     #[cfg(target_os = "linux")]
                     {
-                        self.sync_tray(cx);
+                        this.sync_tray(cx);
                     }
                     #[cfg(target_os = "linux")]
-                    for action in self
+                    for action in this
                         .tray
                         .borrow()
                         .as_ref()
@@ -433,21 +533,13 @@ impl Lifecycle {
                         .flat_map(tray::Tray::actions)
                     {
                         match action {
-                            tray::Action::Show => self.show(cx),
-                            tray::Action::Hide
-                                if self.tray_available(cx) && !update_blocks_close(cx) =>
-                            {
-                                if let Some(handle) = self.window.get() {
-                                    let _ = handle.update(cx, |_, window, _| {
-                                        self.state.borrow_mut().capture(window.window_bounds());
-                                        window.remove_window();
-                                    });
-                                }
+                            tray::Action::Show => this.show(cx),
+                            tray::Action::Hide => {
+                                this.hide(cx);
                             }
-                            tray::Action::Hide => {}
                             tray::Action::Quit => {
                                 if !update_blocks_close(cx) {
-                                    cx.quit();
+                                    this.quit(cx);
                                     return false;
                                 }
                             }
@@ -455,34 +547,30 @@ impl Lifecycle {
                     }
                     #[cfg(target_os = "windows")]
                     {
-                        let action = self
+                        let action = this
                             .windows_tray
                             .borrow_mut()
                             .as_mut()
                             .and_then(tray_windows::Tray::poll);
                         match action {
-                            Some(tray_windows::Action::Show) => self.show(cx),
-                            Some(tray_windows::Action::Hide)
-                                if self.tray_available(cx) && !update_blocks_close(cx) =>
-                            {
-                                if let Some(handle) = self.window.get() {
-                                    let _ =
-                                        handle.update(cx, |_, window, _| self.hide_windows(window));
-                                }
+                            Some(tray_windows::Action::Show) => this.show(cx),
+                            Some(tray_windows::Action::Hide) => {
+                                this.hide(cx);
                             }
                             Some(tray_windows::Action::Quit) => {
                                 if !update_blocks_close(cx) {
-                                    cx.quit();
+                                    this.quit(cx);
                                     return false;
                                 }
                             }
                             _ => {}
                         }
-                        if self.hidden.get() && !self.tray_available(cx) {
-                            self.show(cx);
-                        }
                     }
-                    if let Some(instance) = &self.instance {
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    if this.hidden.get() && !this.tray_available(cx) {
+                        this.show(cx);
+                    }
+                    if let Some(instance) = &this.instance {
                         let mut activate = false;
                         instance.drain(|link| {
                             activate = true;
@@ -491,30 +579,28 @@ impl Lifecycle {
                             }
                         });
                         if activate {
-                            self.show(cx);
+                            this.show(cx);
                         }
                     }
-                    if let Some(handle) = self.window.get() {
+                    if let Some(handle) = this.window.get().handle() {
                         let _ = handle.update(cx, |_, window, _| {
-                            if !self.hidden.get() {
-                                self.state.borrow_mut().capture(window.window_bounds());
+                            #[cfg(any(target_os = "linux", target_os = "windows"))]
+                            if this.hidden.get() {
+                                return;
                             }
+                            this.state.borrow_mut().capture(window.window_bounds());
                         });
-                    } else if self.hidden.get() && !self.tray_available(cx) {
-                        self.show(cx);
                     }
                     ticks = (ticks + 1) % 10;
                     if ticks == 0 {
-                        self.flush();
+                        this.flush();
                     }
                     true
                 }) {
                     break;
                 }
             }
-        })
-        .detach();
-        true
+        })));
     }
 }
 

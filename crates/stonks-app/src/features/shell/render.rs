@@ -86,27 +86,18 @@ impl Render for ShellView {
                     servers.first()
                 }
             });
-        let channels: Vec<&ClientChannel> = match (snapshot, active_server) {
-            (Some(snapshot), Some(server)) => server
-                .channels
-                .iter()
-                .filter_map(|id| snapshot.channels.iter().find(|channel| &channel.id == id))
-                .filter(|channel| self.session.read(cx).can_view_channel(&channel.id))
-                .collect(),
-            (Some(snapshot), None) if self.home => snapshot
-                .channels
-                .iter()
-                .filter(|channel| {
-                    channel.server.is_none() && self.session.read(cx).can_view_channel(&channel.id)
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let channel = self
-            .selected_channel
-            .as_ref()
-            .and_then(|id| channels.iter().copied().find(|channel| &channel.id == id))
-            .filter(|channel| !channel.is_voice());
+        let channel = snapshot
+            .zip(self.selected_channel.as_deref())
+            .and_then(|(snapshot, id)| snapshot.channels.iter().find(|channel| channel.id == id))
+            .filter(|channel| {
+                let belongs = active_server.map_or_else(
+                    || self.home && channel.server.is_none(),
+                    |server| server.channels.contains(&channel.id),
+                );
+                belongs
+                    && !channel.is_voice()
+                    && self.session.read(cx).can_view_channel(&channel.id)
+            });
 
         let deployment = self.session.read(cx).server.clone();
         let preview = if focused || rail_width > 0. {
@@ -127,7 +118,7 @@ impl Render for ShellView {
             });
         if rail.is_none() {
             self.images
-                .update(cx, |images, _| images.set_sources("rail", []));
+                .update(cx, |images, _| images.clear_sources("rail"));
         }
         let dock_side_inset = if focused {
             (16. - theme.space2).max(0.)
@@ -142,7 +133,7 @@ impl Render for ShellView {
         let docked = docked_channels || focused;
         if !focused {
             self.images
-                .update(cx, |images, _| images.set_sources("voice-dock", []));
+                .update(cx, |images, _| images.clear_sources("voice-dock"));
         }
         let open_desktop_modules = cx.listener(|this, _: &ClickEvent, window, cx| {
             this.open_desktop_modules(window, cx);
@@ -210,29 +201,29 @@ impl Render for ShellView {
             )
         });
 
-        let deployment = self.session.read(cx).server.clone();
-        let groups = match (active_server, snapshot) {
-            (Some(server), Some(snapshot)) => roster::groups(
-                server,
-                channel,
-                snapshot,
-                deployment
-                    .as_ref()
-                    .and_then(|server| server.endpoints.autumn.as_deref()),
-                deployment
-                    .as_ref()
-                    .map(|server| server.endpoints.api.as_str()),
-            ),
-            _ => Vec::new(),
-        };
-        let member_panel_width = if focused {
-            390_f32.min(viewport - 24.)
-        } else {
-            member_width
-        };
         let members_panel = if (wide_members && !self.home && (docked_members || member_slide > 0.))
             || (focused && !self.home && (drawer_members || drawer_slide > 0.))
         {
+            let member_panel_width = if focused {
+                390_f32.min(viewport - 24.)
+            } else {
+                member_width
+            };
+            let groups = active_server
+                .zip(snapshot)
+                .map_or_else(Vec::new, |(server, snapshot)| {
+                    roster::groups(
+                        server,
+                        channel,
+                        snapshot,
+                        deployment
+                            .as_ref()
+                            .and_then(|server| server.endpoints.autumn.as_deref()),
+                        deployment
+                            .as_ref()
+                            .map(|server| server.endpoints.api.as_str()),
+                    )
+                });
             Some(
                 self.render_members(
                     groups,
@@ -247,9 +238,8 @@ impl Render for ShellView {
                 .into_any_element(),
             )
         } else {
-            self.images.update(cx, |images, _| {
-                images.set_sources("members", Vec::<(String, u32)>::new())
-            });
+            self.images
+                .update(cx, |images, _| images.clear_sources("members"));
             None
         };
         use compact::{Route, Tab};
@@ -258,7 +248,7 @@ impl Render for ShellView {
         let home_list = matches!(route, Route::Messages | Route::Friends);
         let focused_friends = route == Route::Friends;
         let channel_list = matches!(route, Route::Channels(_)) && active_server.is_some();
-        let you = self.compact_nav.tab == Tab::You;
+        let compact_sidebar = focused && channel_list && self.account_settings.is_none();
         let settings_home = self
             .account_settings
             .as_ref()
@@ -279,43 +269,69 @@ impl Render for ShellView {
             (px(0.), None)
         };
         let sidebar_width = if focused { viewport } else { sidebar_width };
-        let sidebar = if !focused && self.home {
-            div()
-                .w(px(sidebar_width))
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .min_h_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(HEADER_HEIGHT))
-                        .flex_shrink_0()
-                        .child(self.home_tabs(self.wide_friends, theme, cx).w_full()),
-                )
-                .child(if self.wide_friends {
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .px(px(theme.space4))
-                        .children(self.friends_controls(theme, cx))
-                } else {
-                    self.render_home_messages(snapshot, false, px(0.), theme, cx)
-                })
-                .children(sidebar_footer)
-        } else {
-            self.render_channel_sidebar(
-                &channels,
-                active_server,
-                snapshot,
-                sidebar_width,
-                sidebar_footer,
-                bottom_inset,
-                theme,
-                window,
-                cx,
+        let render_channel_sidebar = compact_sidebar || (visible_channel_width > 0. && !self.home);
+        if !render_channel_sidebar {
+            self.images
+                .update(cx, |images, _| images.clear_sources("voice-roster"));
+        }
+        let mut sidebar = if visible_channel_width > 0. && self.home {
+            Some(
+                div()
+                    .w(px(sidebar_width))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(HEADER_HEIGHT))
+                            .flex_shrink_0()
+                            .child(self.home_tabs(self.wide_friends, theme, cx).w_full()),
+                    )
+                    .child(if self.wide_friends {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .px(px(theme.space4))
+                            .children(self.friends_controls(theme, cx))
+                    } else {
+                        self.render_home_messages(snapshot, false, px(0.), theme, cx)
+                    })
+                    .children(sidebar_footer)
+                    .into_any_element(),
             )
+        } else if render_channel_sidebar {
+            let channels: Vec<&ClientChannel> =
+                active_server
+                    .zip(snapshot)
+                    .map_or_else(Vec::new, |(server, snapshot)| {
+                        server
+                            .channels
+                            .iter()
+                            .filter_map(|id| {
+                                snapshot.channels.iter().find(|channel| &channel.id == id)
+                            })
+                            .filter(|channel| self.session.read(cx).can_view_channel(&channel.id))
+                            .collect()
+                    });
+            Some(
+                self.render_channel_sidebar(
+                    &channels,
+                    active_server,
+                    snapshot,
+                    sidebar_width,
+                    sidebar_footer,
+                    bottom_inset,
+                    theme,
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            )
+        } else {
+            None
         };
         let mut pane = (!focused || (detail && channel.is_some())).then(|| {
             self.render_conversation(
@@ -409,7 +425,6 @@ impl Render for ShellView {
             None
         };
 
-        let mut sidebar = Some(sidebar.into_any_element());
         let mut members_panel = members_panel;
         let mut rail = rail.map(IntoElement::into_any_element);
         let mut root = div()
@@ -523,7 +538,7 @@ impl Render for ShellView {
                                 .w(px(channel_width))
                                 .flex()
                                 .flex_col()
-                                .child(sidebar.take().unwrap())
+                                .children(sidebar.take())
                                 .when(!channels_open, |sidebar| {
                                     sidebar.child(div().absolute().inset_0().occlude())
                                 }),
@@ -533,8 +548,12 @@ impl Render for ShellView {
             .children(pane)
             .when(focused, |root| {
                 let mut body = compact_body.take().unwrap();
-                if channel_list && !you && self.account_settings.is_none() {
-                    body = body.child(div().flex_1().min_h_0().child(sidebar.take().unwrap()));
+                if compact_sidebar {
+                    body = body.children(
+                        sidebar
+                            .take()
+                            .map(|sidebar| div().flex_1().min_h_0().child(sidebar)),
+                    );
                 }
                 root.child(
                     div()

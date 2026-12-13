@@ -9,6 +9,7 @@ pub(super) mod roster;
 mod screens;
 mod soundboard;
 mod video;
+mod window_open;
 
 use crate::{runtime::spawn_core, session::Session};
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -42,6 +43,7 @@ pub struct Voice {
     dock_position: Option<Point<Pixels>>,
     drag_offset: Point<Pixels>,
     viewer: Option<video::OpenViewer>,
+    pending_viewer: Option<video::PendingViewer>,
     viewer_generation: u64,
     camera_setup_generation: u64,
 }
@@ -67,7 +69,14 @@ enum Control {
 }
 
 impl Voice {
-    pub fn new(cx: &App) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.on_release(|voice, cx| {
+            voice.close_viewer(cx);
+            if let Some(call) = &mut voice.call {
+                call.music.close_detached(cx);
+            }
+        })
+        .detach();
         Self {
             listening: listening::Listening::load(cx),
             ..Self::default()
@@ -190,10 +199,11 @@ impl Voice {
                 let snapshot = snapshots.borrow_and_update().clone();
                 if this
                     .update(cx, |this, cx| {
-                        if !snapshot
+                        let connected = snapshot
                             .as_ref()
-                            .is_some_and(|state| state.phase == VoicePhase::Connected)
-                        {
+                            .is_some_and(|state| state.phase == VoicePhase::Connected);
+                        if !connected {
+                            this.cancel_pending_viewer(cx);
                             this.away_reader = None;
                             this.participant_volume = None;
                             this.dock_overflow = None;
@@ -208,10 +218,7 @@ impl Voice {
                             this.close_viewer(cx);
                         }
                         if let Some(call) = &mut this.call {
-                            if !snapshot
-                                .as_ref()
-                                .is_some_and(|s| s.phase == VoicePhase::Connected)
-                            {
+                            if !connected {
                                 call.music.reset_card(cx);
                                 call.screen.setup = None;
                                 call.camera.clear_setup(cx);
@@ -233,7 +240,14 @@ impl Voice {
                     return;
                 }
             }
-            let _ = this.update(cx, |this, cx| this.close_viewer(cx));
+            let _ = this.update(cx, |this, cx| {
+                this.close_viewer(cx);
+                if let Some(call) = &mut this.call {
+                    call.snapshot = None;
+                    call.music.close_detached(cx);
+                }
+                cx.notify();
+            });
             let result = worker.await;
             use stonks_core::voice::diagnostics;
             diagnostics::record(format_args!(

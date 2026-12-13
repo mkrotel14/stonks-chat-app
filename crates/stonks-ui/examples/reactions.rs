@@ -87,7 +87,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             fonts::register(cx);
-            gpui_kit::open_window(
+            let open = gpui_kit::open_window(
                 WindowOptions {
                     app_id: Some("stonks-reactions-preview".into()),
                     window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -99,8 +99,11 @@ fn main() {
                 },
                 cx,
                 |_, cx| cx.new(|_| Preview),
-            )
-            .expect("reaction fixture window");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                open.await.expect("reaction fixture window");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }

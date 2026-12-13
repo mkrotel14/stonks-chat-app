@@ -244,6 +244,11 @@ enum PlayerEvent {
     LayoutChanged,
     Activated(String),
 }
+enum LocalError {
+    Download(String),
+    Fullscreen(String),
+}
+
 pub struct MediaPlayer {
     enabled: bool,
     spec: Spec,
@@ -259,7 +264,7 @@ pub struct MediaPlayer {
     focus_wired: bool,
     scrub: Option<(f64, Instant)>,
 
-    local_error: Option<String>,
+    local_error: Option<LocalError>,
 
     downloading: bool,
     download_generation: u64,
@@ -270,8 +275,6 @@ pub struct MediaPlayer {
     metadata: Option<Work>,
     metadata_generation: u64,
     fullscreen: Option<fullscreen::FullscreenWindow>,
-    fullscreen_generation: u64,
-    fullscreen_opening: bool,
     _subscriptions: Vec<Subscription>,
 }
 impl EventEmitter<PlayerEvent> for MediaPlayer {}
@@ -352,8 +355,6 @@ impl MediaPlayer {
             metadata: None,
             metadata_generation: 0,
             fullscreen: None,
-            fullscreen_generation: 0,
-            fullscreen_opening: false,
             _subscriptions: subscriptions,
         }
     }
@@ -463,7 +464,10 @@ impl MediaPlayer {
     }
     fn error(&self) -> Option<&str> {
         self.local_error
-            .as_deref()
+            .as_ref()
+            .map(|error| match error {
+                LocalError::Download(message) | LocalError::Fullscreen(message) => message.as_str(),
+            })
             .or(self.current.error.as_deref())
     }
     fn toggle(&mut self, cx: &mut Context<Self>) {
@@ -582,7 +586,7 @@ impl MediaPlayer {
                 this.downloading = false;
                 match result {
                     Ok(saved) => this.saved = saved,
-                    Err(error) => this.local_error = Some(error),
+                    Err(error) => this.local_error = Some(LocalError::Download(error)),
                 }
                 if before != this.geometry() {
                     cx.emit(PlayerEvent::LayoutChanged);

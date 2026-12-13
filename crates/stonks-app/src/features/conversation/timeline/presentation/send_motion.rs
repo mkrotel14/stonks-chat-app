@@ -64,14 +64,6 @@ struct MovingContent {
     child: Option<AnyElement>,
 }
 
-impl IntoElement for MovingContent {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for MovingContent {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -169,7 +161,7 @@ mod tests {
     #[test]
     fn measured_list_keeps_its_layout_when_content_moves_or_motion_is_reduced() {
         use gpui_kit::{
-            canvas, list, AnyWindowHandle, AppContext, Context, Entity, IntoElement, ListAlignment,
+            canvas, list, AnyWindowHandle, AppContext, Context, IntoElement, ListAlignment,
             ListState, Pixels, Render, Styled, Window, WindowOptions,
         };
         use std::{cell::Cell, rc::Rc};
@@ -207,28 +199,31 @@ mod tests {
             let content = Rc::new(Cell::new(Point::default()));
             let next = Rc::new(Cell::new(Point::default()));
             let origin = point(px(12.), px(80.));
-            let window = cx
-                .open_window(WindowOptions::default(), |_, cx| {
-                    let view: Entity<Measured> = cx.new(|cx| Measured {
-                        list: ListState::new(2, ListAlignment::Top, px(0.)),
-                        flight: Flight::new(origin, cx.background_executor().now()),
-                        content: content.clone(),
-                        next: next.clone(),
-                    });
-                    view
+            let (view_content, view_next) = (content.clone(), next.clone());
+            let open = cx.open_window(WindowOptions::default(), move |_, cx| {
+                cx.new(|cx| Measured {
+                    list: ListState::new(2, ListAlignment::Top, px(0.)),
+                    flight: Flight::new(origin, cx.background_executor().now()),
+                    content: view_content,
+                    next: view_next,
                 })
-                .unwrap();
-            assert_eq!(content.get(), origin);
-            let normal = next.get();
-            cx.set_reduce_motion(true);
-            window.update(cx, |_, _, cx| cx.notify()).unwrap();
-            AnyWindowHandle::from(window)
-                .update(cx, |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            assert_ne!(content.get(), origin);
-            assert_eq!(next.get(), normal);
-            assert_eq!(next.get() - content.get(), point(px(0.), px(24.)));
-            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+            });
+            cx.spawn(async move |cx| {
+                let opened = open.await;
+                cx.update(|cx| cx.quit());
+                let window = opened.unwrap();
+                assert_eq!(content.get(), origin);
+                let normal = next.get();
+                cx.update(|cx| cx.set_reduce_motion(true));
+                window.update(cx, |_, _, cx| cx.notify()).unwrap();
+                AnyWindowHandle::from(window)
+                    .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+                assert_ne!(content.get(), origin);
+                assert_eq!(next.get(), normal);
+                assert_eq!(next.get() - content.get(), point(px(0.), px(24.)));
+            })
+            .detach();
         });
     }
 

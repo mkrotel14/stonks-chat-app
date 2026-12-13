@@ -7,7 +7,7 @@ use stonks_ui::{
     components::{Button, ButtonVariant},
     i18n::t,
     icons::Icon,
-    markdown::{self, MentionContext},
+    markdown,
 };
 
 use super::super::{outbox::Row, Timeline};
@@ -128,11 +128,7 @@ impl RowRenderer {
                 &message.content,
                 &id,
                 &text_theme,
-                &MentionContext {
-                    users: &self.users,
-                    channels: &self.channels,
-                    roles: &self.roles,
-                },
+                &self.metadata.mentions(),
                 &HashSet::new(),
                 Rc::new(|_, _, _| {}),
                 markdown::InlineActions::default(),

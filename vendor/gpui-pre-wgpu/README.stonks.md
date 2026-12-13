@@ -1,6 +1,6 @@
 # Stonks GPUI renderer patch
 
-Source: crates.io `gpui-pre-wgpu` 0.3.12 (Zed `d2a4fb6` snapshot), used by `gpui-kit` 0.9.1 with `wgpu` 30.0.1. The Apache license is retained. The local policy lives in `src/native_adapter_policy.rs` and is applied in `src/wgpu_context.rs`; the app's manifest patches this crate so the Linux platform and startup caller share one policy.
+Source: crates.io `gpui-pre-wgpu` 0.3.16 (Zed `344bcda` snapshot), used by `gpui-kit` 0.13.0. The Apache license is retained. The local policy lives in `src/native_adapter_policy.rs` and is applied in `src/wgpu_context.rs`; the app's manifest patches this crate so the Linux platform and startup caller share one policy.
 
 Linux startup should call `gpui_wgpu::set_native_adapter_policy(policy)` once before opening any GPUI windows: `NativeAdapterPolicy::Automatic` for acceleration enabled, `NativeAdapterPolicy::SoftwareOnly` for disabled. Handle `Err(active_policy)` as a startup ordering/configuration error. Changes require an app restart; the renderer defaults to Automatic if no policy was supplied.
 

@@ -6,10 +6,12 @@ use gpui_kit::*;
 use stonks_ui::{fonts, i18n::t, theme::CurrentTheme, Theme};
 use tokio::sync::watch;
 
-use super::{MusicActions, MusicCard, MusicLayout};
+use super::{super::window_open::PendingWindow, MusicActions, MusicCard, MusicLayout};
 
-/// Opens a native player centered on the supplied display. Apply the initial and
-/// subsequent snapshots to the returned card using the returned window handle.
+type OpenedPlayer = (AnyWindowHandle, Entity<MusicCard>);
+
+/// Opens a native player centered on the supplied display. Apply snapshots to
+/// the card using the window handle delivered to `on_open`.
 /// `on_close` runs once on the GPUI thread after the view is released.
 pub(super) fn open(
     display_id: Option<DisplayId>,
@@ -17,10 +19,11 @@ pub(super) fn open(
     volume: u8,
     actions: MusicActions,
     on_close: impl FnOnce(&mut App) + 'static,
+    on_open: impl FnOnce(gpui_kit::Result<OpenedPlayer>, &mut App) -> bool + 'static,
     cx: &mut App,
-) -> gpui_kit::Result<(AnyWindowHandle, Entity<MusicCard>)> {
+) -> PendingWindow {
     let bounds = Bounds::centered(display_id, size(px(720.), px(480.)), cx);
-    let (handle, view) = gpui_kit::open_window(
+    PendingWindow::open(
         WindowOptions {
             app_id: Some("stonks-chat-gpui".into()),
             display_id,
@@ -40,8 +43,11 @@ pub(super) fn open(
             let card = cx.new(|cx| MusicCard::new(volume, actions, window, cx));
             cx.new(|cx| PlayerWindow::new(card, frames, on_close, window, cx))
         },
-    )?;
-    Ok((handle, view.read(cx).card.clone()))
+        move |result, cx| {
+            let opened = result.map(|(handle, view)| (handle, view.read(cx).card.clone()));
+            on_open(opened, cx)
+        },
+    )
 }
 
 struct PlayerWindow {

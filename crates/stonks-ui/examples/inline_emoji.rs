@@ -182,7 +182,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             fonts::register(cx);
-            gpui_kit::open_window(
+            let open = gpui_kit::open_window(
                 WindowOptions {
                     app_id: Some("stonks-inline-emoji-fixture".into()),
                     window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -199,8 +199,11 @@ fn main() {
                         status: String::new(),
                     })
                 },
-            )
-            .expect("inline fixture window");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                open.await.expect("inline fixture window");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }

@@ -342,7 +342,7 @@ fn main() {
                 cx,
             );
             let compact = std::env::args().any(|arg| arg == "--compact");
-            gpui_kit::open_window(
+            let open = gpui_kit::open_window(
                 WindowOptions {
                     app_id: Some("stonks-inline-media-preview".into()),
                     titlebar: Some(TitlebarOptions {
@@ -362,8 +362,11 @@ fn main() {
                 },
                 cx,
                 |window, cx| cx.new(|cx| Preview::new(window, cx)),
-            )
-            .expect("offline media window");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                open.await.expect("offline media window");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }

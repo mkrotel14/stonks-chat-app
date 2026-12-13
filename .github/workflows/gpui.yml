@@ -66,7 +66,7 @@ jobs:
             echo "Arch snapshot install failed (attempt $attempt/3); retrying in 10s" >&2
             sleep 10
           done
-          rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
           clang++ --version
           pkg-config --atleast-version=1.28 gstreamer-1.0
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -147,7 +147,7 @@ jobs:
       - name: Install pinned Rust and MSVC GStreamer SDK
         shell: pwsh
         run: |
-          rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'Rust installation failed' }
           packaging/gpui/windows.ps1 -Mode Setup
       - name: Check GPUI and link the release executable

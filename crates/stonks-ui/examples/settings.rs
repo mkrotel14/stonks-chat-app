@@ -324,7 +324,7 @@ fn main() {
             gpui_kit::init(cx);
             fonts::register(cx);
             let wide = std::env::args().any(|arg| arg == "--wide");
-            gpui_kit::open_window(
+            let open = gpui_kit::open_window(
                 WindowOptions {
                     app_id: Some("stonks-settings-preview".into()),
                     titlebar: Some(TitlebarOptions {
@@ -344,8 +344,11 @@ fn main() {
                 },
                 cx,
                 |window, cx| cx.new(|cx| Preview::new(window, cx)),
-            )
-            .expect("settings preview");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                open.await.expect("settings preview");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }

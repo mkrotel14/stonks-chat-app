@@ -5,6 +5,7 @@ mod media;
 pub(super) mod mentioned_user;
 pub(super) mod navigation;
 mod outgoing;
+mod projections;
 mod row;
 pub(super) mod send_motion;
 pub(super) mod system;

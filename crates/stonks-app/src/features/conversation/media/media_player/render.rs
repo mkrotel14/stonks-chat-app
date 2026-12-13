@@ -165,8 +165,10 @@ impl MediaPlayer {
                         .child(error.to_owned()),
                 )
                 .disabled(self.current.status == PlaybackStatus::Loading)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.current.status == PlaybackStatus::Failed {
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if matches!(this.local_error, Some(LocalError::Fullscreen(_))) {
+                        this.open_fullscreen(window, cx);
+                    } else if this.current.status == PlaybackStatus::Failed {
                         this.toggle(cx);
                     } else {
                         this.download(cx);

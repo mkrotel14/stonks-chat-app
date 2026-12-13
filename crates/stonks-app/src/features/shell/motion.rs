@@ -98,14 +98,6 @@ struct ClippedRows {
     progress: f32,
 }
 
-impl IntoElement for ClippedRows {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ClippedRows {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -231,36 +223,40 @@ mod tests {
     fn disclosure_starts_closed_and_reserves_only_the_revealed_height() {
         gpui_kit::platform::headless().run(|cx| {
             let layout = Rc::new(Cell::new((px(0.), px(0.))));
-            let handle = cx
-                .open_window(WindowOptions::default(), |_, cx| {
-                    cx.new(|_| DisclosureTest {
-                        collapsed: true,
-                        layout: layout.clone(),
-                        ..DisclosureTest::default()
-                    })
+            let view_layout = layout.clone();
+            let open = cx.open_window(WindowOptions::default(), move |_, cx| {
+                cx.new(|_| DisclosureTest {
+                    collapsed: true,
+                    layout: view_layout,
+                    ..DisclosureTest::default()
                 })
-                .unwrap();
-            assert_eq!(layout.get(), (px(0.), px(0.)));
+            });
+            cx.spawn(async move |cx| {
+                let opened = open.await;
+                cx.update(|cx| cx.quit());
+                let handle = opened.unwrap();
+                assert_eq!(layout.get(), (px(0.), px(0.)));
 
-            let mut render = |collapsed, progress_override, reduced| {
-                cx.set_reduce_motion(reduced);
-                handle
-                    .update(cx, |view, _, cx| {
-                        view.collapsed = collapsed;
-                        view.progress_override = progress_override;
-                        cx.notify();
-                    })
-                    .unwrap();
-                AnyWindowHandle::from(handle)
-                    .update(cx, |_, window, cx| window.draw(cx).clear(cx))
-                    .unwrap();
-                layout.get()
-            };
-            assert_eq!(render(false, None, false), (px(0.), px(0.)));
-            assert_eq!(render(false, Some(0.5), false), (px(36.), px(20.)));
-            assert_eq!(render(false, None, true), (px(36.), px(40.)));
-            assert_eq!(render(true, None, true), (px(0.), px(0.)));
-            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+                let mut render = |collapsed, progress_override, reduced| {
+                    cx.update(|cx| cx.set_reduce_motion(reduced));
+                    handle
+                        .update(cx, |view, _, cx| {
+                            view.collapsed = collapsed;
+                            view.progress_override = progress_override;
+                            cx.notify();
+                        })
+                        .unwrap();
+                    AnyWindowHandle::from(handle)
+                        .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                        .unwrap();
+                    layout.get()
+                };
+                assert_eq!(render(false, None, false), (px(0.), px(0.)));
+                assert_eq!(render(false, Some(0.5), false), (px(36.), px(20.)));
+                assert_eq!(render(false, None, true), (px(36.), px(40.)));
+                assert_eq!(render(true, None, true), (px(0.), px(0.)));
+            })
+            .detach();
         });
     }
 }

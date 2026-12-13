@@ -16,6 +16,8 @@ use stonks_ui::{
 };
 use tokio::sync::watch;
 
+use super::super::window_open::PendingWindow;
+
 /// A per-track latest-frame feed. Move or clone it into the decoder task.
 /// Dropping the last producer closes the viewer; closing the viewer stops the feed.
 #[derive(Clone)]
@@ -165,19 +167,19 @@ impl AudioRail {
 
 /// Open one native top-level viewer on the GPUI thread. Pass the opener's
 /// display to center it there; subsequent placement is compositor-managed.
-/// Keep the handle for explicit close/activation. `on_close` runs once on
-/// GPUI after the view is released (not if window creation fails).
+/// `on_close` runs once on GPUI after the view is released.
 pub(super) fn open(
     title: SharedString,
     display_id: Option<DisplayId>,
+    rx: watch::Receiver<Option<Arc<RenderImage>>>,
     audio: Option<AudioControls>,
     retry: impl Fn() + 'static,
     on_close: impl FnOnce(&mut App) + 'static,
+    on_open: impl FnOnce(gpui_kit::Result<AnyWindowHandle>, &mut App) -> bool + 'static,
     cx: &mut App,
-) -> gpui_kit::Result<(AnyWindowHandle, FrameFeed)> {
-    let (feed, rx) = FrameFeed::channel();
+) -> PendingWindow {
     let bounds = Bounds::centered(display_id, size(px(720.), px(450.)), cx);
-    let (handle, _) = gpui_kit::open_window(
+    PendingWindow::open(
         WindowOptions {
             app_id: Some("stonks-chat-gpui".into()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -195,8 +197,8 @@ pub(super) fn open(
         },
         cx,
         move |window, cx| cx.new(|cx| Viewer::new(title, rx, audio, retry, on_close, window, cx)),
-    )?;
-    Ok((handle, feed))
+        move |result, cx| on_open(result.map(|(handle, _)| handle), cx),
+    )
 }
 
 const CHROME_TIMEOUT: Duration = Duration::from_millis(2600);

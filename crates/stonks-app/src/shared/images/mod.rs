@@ -1,11 +1,11 @@
 //! Account-scoped image cache. Completed textures survive channel navigation;
 //! pending work follows active surfaces. Four workers, bounded decoded LRU,
 //! explicit retries and identity-checked completions keep memory/work bounded.
-use crate::session::Session;
 use crate::runtime::spawn_core;
+use crate::session::Session;
 use futures_util::future::{AbortHandle, Abortable};
-use gpui_kit::{Context, Entity, RenderImage, Subscription, Task};
-use std::sync::Arc;
+use gpui_kit::{Context, Entity, EventEmitter, RenderImage, Subscription, Task};
+use std::{collections::HashSet, sync::Arc};
 use stonks_core::{http::HttpPolicy, media};
 
 mod cache;
@@ -50,12 +50,24 @@ struct Work {
     _task: Task<()>,
 }
 
+pub(crate) enum ImageChange {
+    Reset,
+    // `get` can fall back to any cached edge of the same URL.
+    Urls(Vec<String>),
+    // None means the bounded set of waiting URLs overflowed.
+    RetryAvailable(Option<Vec<String>>),
+}
+
 pub struct Images {
     policy: Arc<HttpPolicy>,
     cache: Cache<Arc<RenderImage>, Work>,
+    reads: Option<HashSet<(String, u32)>>,
+    waiting_urls: Option<HashSet<String>>,
     workers: Arc<tokio::sync::Semaphore>,
     _session: Subscription,
 }
+
+impl EventEmitter<ImageChange> for Images {}
 
 fn identity(session: &Session) -> Option<(String, String)> {
     session
@@ -79,12 +91,16 @@ impl Images {
         cache.activate(identity(session.read(cx)));
         let observe = cx.observe(session, |this, session, cx| {
             if this.cache.activate(identity(session.read(cx))) {
+                this.waiting_urls = Some(HashSet::new());
+                cx.emit(ImageChange::Reset);
                 cx.notify();
             }
         });
         Self {
             policy,
             cache,
+            reads: None,
+            waiting_urls: Some(HashSet::new()),
             workers: Arc::new(tokio::sync::Semaphore::new(4)),
             _session: observe,
         }
@@ -103,6 +119,49 @@ impl Images {
         );
     }
 
+    /// Unmount a surface without walking pending entries on subsequent draws.
+    pub(crate) fn clear_sources(&mut self, scope: &'static str) {
+        self.cache.clear_sources(scope);
+    }
+
+    pub(crate) fn has_source(&self, scope: &'static str, url: &str, edge: u32) -> bool {
+        self.cache.has_source(scope, &key(url, edge))
+    }
+
+    // A synchronous row-render callback may update this entity any number of
+    // times. Capture its reads without holding an entity borrow across it.
+    pub(crate) fn begin_reads(&mut self) {
+        assert!(self.reads.is_none(), "nested image read capture");
+        self.reads = Some(HashSet::new());
+    }
+
+    pub(crate) fn end_reads(&mut self) -> HashSet<(String, u32)> {
+        self.reads.take().expect("active image read capture")
+    }
+
+    fn emit_changes(&mut self, cx: &mut Context<Self>) {
+        let mut urls: Vec<_> = self
+            .cache
+            .take_changed_keys()
+            .into_iter()
+            .filter_map(|key| key.split_once(':').map(|(_, url)| url.to_owned()))
+            .collect();
+        if !urls.is_empty() {
+            urls.sort_unstable();
+            urls.dedup();
+            cx.emit(ImageChange::Urls(urls));
+        }
+    }
+
+    fn wake_waiting(&mut self, cx: &mut Context<Self>) {
+        match self.waiting_urls.replace(HashSet::new()) {
+            Some(urls) if urls.is_empty() => {}
+            urls => cx.emit(ImageChange::RetryAvailable(
+                urls.map(|urls| urls.into_iter().collect()),
+            )),
+        }
+    }
+
     pub fn state(&self, url: Option<&str>, edge: u32) -> ImageLoadState {
         url.map_or(ImageLoadState::Missing, |url| {
             self.cache.state(&key(url, edge))
@@ -118,6 +177,9 @@ impl Images {
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
         let url = url?;
+        if let Some(reads) = &mut self.reads {
+            reads.insert((url.to_owned(), edge));
+        }
         let key = key(url, edge);
         if let Some(image) = self.cache.get(&key) {
             return Some(image);
@@ -129,7 +191,19 @@ impl Images {
         if self.cache.state(&key) != ImageLoadState::Missing {
             return fallback;
         }
-        let Some(ticket) = self.cache.reserve(key) else {
+        let ticket = self.cache.reserve(key);
+        // Reservation can evict a usable same-URL fallback or a failed entry
+        // even before the new request completes.
+        self.emit_changes(cx);
+        let Some(ticket) = ticket else {
+            if self.cache.is_active() {
+                if let Some(urls) = &mut self.waiting_urls {
+                    urls.insert(url.to_owned());
+                    if urls.len() > MAX_ENTRIES {
+                        self.waiting_urls = None;
+                    }
+                }
+            }
             return fallback;
         };
         let policy = self.policy.clone();
@@ -159,6 +233,8 @@ impl Images {
                 let result = result
                     .map(|decoded| (Arc::new(RenderImage::new(decoded.frames)), decoded.bytes));
                 if this.cache.complete(&completion, result) {
+                    this.emit_changes(cx);
+                    this.wake_waiting(cx);
                     cx.notify();
                 }
             })
@@ -178,7 +254,13 @@ impl Images {
         self.state(url, edge) == ImageLoadState::Failed
     }
     pub fn retry(&mut self, url: &str, edge: u32, cx: &mut Context<Self>) {
-        self.cache.retry(&key(url, edge));
+        let key = key(url, edge);
+        let was_pending = self.cache.state(&key) == ImageLoadState::Loading;
+        self.cache.retry(key);
+        self.emit_changes(cx);
+        if was_pending {
+            self.wake_waiting(cx);
+        }
         cx.notify();
     }
 }

@@ -71,7 +71,7 @@ fn main() {
     gpui_kit::application().run(|cx| {
         gpui_kit::init(cx);
         fonts::register(cx);
-        gpui_kit::open_window(
+        let open = gpui_kit::open_window(
             WindowOptions {
                 app_id: Some("stonks-buttons-preview".into()),
                 ..Default::default()
@@ -83,8 +83,11 @@ fn main() {
                     focus_ready: false,
                 })
             },
-        )
-        .expect("button preview");
-        cx.activate(true);
+        );
+        cx.spawn(async move |cx| {
+            open.await.expect("button preview");
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
 }

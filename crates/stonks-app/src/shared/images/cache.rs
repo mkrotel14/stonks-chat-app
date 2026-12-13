@@ -36,6 +36,7 @@ pub struct Cache<V, W> {
     max_entries: usize,
     max_bytes: usize,
     max_pending: usize,
+    changed_keys: Vec<String>,
 }
 
 impl<V: Clone, W> Cache<V, W> {
@@ -50,6 +51,7 @@ impl<V: Clone, W> Cache<V, W> {
             max_entries,
             max_bytes,
             max_pending,
+            changed_keys: Vec::new(),
         }
     }
     pub fn activate(&mut self, identity: Option<(String, String)>) -> bool {
@@ -58,6 +60,7 @@ impl<V: Clone, W> Cache<V, W> {
         }
         self.entries.clear();
         self.sources.clear();
+        self.changed_keys.clear();
         self.epoch = self.epoch.wrapping_add(1);
         self.identity = identity;
         true
@@ -86,6 +89,9 @@ impl<V: Clone, W> Cache<V, W> {
             .map(|(key, _)| key.clone())?;
         self.get(&key)
     }
+    pub fn is_active(&self) -> bool {
+        self.identity.is_some()
+    }
     pub fn pending(&self) -> usize {
         self.entries.values().filter(|entry| entry.pending).count()
     }
@@ -94,11 +100,38 @@ impl<V: Clone, W> Cache<V, W> {
             return;
         }
         self.sources.insert(scope, sources.into_iter().collect());
+        self.cancel_unowned_pending();
+    }
+    pub fn clear_sources(&mut self, scope: &'static str) {
+        if self.sources.remove(scope).is_some() {
+            self.cancel_unowned_pending();
+        }
+    }
+    fn cancel_unowned_pending(&mut self) {
         // Navigation cancels stale downloads, not completed browser-equivalent
         // cache entries. Dropping W aborts pending transport/decode ownership.
         self.entries.retain(|key, entry| {
             !entry.pending || self.sources.values().any(|sources| sources.contains(key))
         });
+    }
+    pub fn has_source(&self, scope: &'static str, key: &str) -> bool {
+        self.sources
+            .get(scope)
+            .is_some_and(|keys| keys.contains(key))
+    }
+    fn remove(&mut self, key: String) {
+        // Missing and pending both render as a placeholder (or a same-URL
+        // fallback). Removing ready pixels or a failure changes row output.
+        if self
+            .entries
+            .remove(&key)
+            .is_some_and(|entry| !entry.pending)
+        {
+            self.changed_keys.push(key);
+        }
+    }
+    pub fn take_changed_keys(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.changed_keys)
     }
     fn active(&self, key: &str) -> bool {
         self.sources.values().any(|sources| sources.contains(key))
@@ -119,7 +152,7 @@ impl<V: Clone, W> Cache<V, W> {
         }
         while self.entries.len() >= self.max_entries {
             let oldest = self.eviction_candidate(&key)?;
-            self.entries.remove(&oldest);
+            self.remove(oldest);
         }
         self.tick = self.tick.wrapping_add(1);
         self.serial = self.serial.wrapping_add(1);
@@ -172,7 +205,7 @@ impl<V: Clone, W> Cache<V, W> {
                 let Some(oldest) = self.eviction_candidate(&ticket.key) else {
                     break;
                 };
-                self.entries.remove(&oldest);
+                self.remove(oldest);
             }
         }
         self.tick = self.tick.wrapping_add(1);
@@ -186,10 +219,11 @@ impl<V: Clone, W> Cache<V, W> {
             entry.value = Some(value);
             entry.bytes = bytes;
         }
+        self.changed_keys.push(ticket.key.clone());
         true
     }
-    pub fn retry(&mut self, key: &str) {
-        self.entries.remove(key);
+    pub fn retry(&mut self, key: String) {
+        self.remove(key);
     }
 }
 
@@ -212,6 +246,21 @@ mod tests {
         let ticket = cache.reserve(key.into()).unwrap();
         assert!(cache.complete(&ticket, Some((value, bytes))));
     }
+    #[test]
+    fn repeated_unmount_does_not_scan_and_cancel_new_work() {
+        let mut cache = cache();
+        cache.set_sources("members", ["member".into(), "shared".into()]);
+        cache.set_sources("timeline", ["shared".into()]);
+        assert!(cache.reserve("member".into()).is_some());
+        assert!(cache.reserve("shared".into()).is_some());
+        cache.clear_sources("members");
+        assert_eq!(cache.state("member"), ImageLoadState::Missing);
+        assert_eq!(cache.state("shared"), ImageLoadState::Loading);
+        assert!(cache.reserve("next".into()).is_some());
+        cache.clear_sources("members");
+        assert_eq!(cache.state("next"), ImageLoadState::Loading);
+    }
+
     #[test]
     fn cold_load_deduplicates_and_warm_channel_revisit_needs_no_new_request() {
         let mut cache = cache();
@@ -321,13 +370,44 @@ mod tests {
         assert!(cache.reserve("public-url".into()).is_none());
     }
     #[test]
+    fn reports_completion_retry_and_both_eviction_paths_by_key() {
+        let mut cache = Cache::<&str, ()>::new(2, 8, 2);
+        cache.activate(Some(("deployment".into(), "alice".into())));
+        let small = cache.reserve("80:https://cdn/photo".into()).unwrap();
+        assert!(cache.take_changed_keys().is_empty());
+        cache.complete(&small, Some(("small", 5)));
+        assert_eq!(cache.take_changed_keys(), ["80:https://cdn/photo"]);
+
+        let large = cache.reserve("1280:https://cdn/photo".into()).unwrap();
+        cache.complete(&large, Some(("large", 8)));
+        assert_eq!(
+            cache.take_changed_keys(),
+            ["80:https://cdn/photo", "1280:https://cdn/photo"]
+        );
+
+        let failed = cache.reserve("1280:https://cdn/failed".into()).unwrap();
+        cache.complete(&failed, None);
+        assert_eq!(cache.take_changed_keys(), ["1280:https://cdn/failed"]);
+        let pending = cache.reserve("80:https://cdn/avatar".into()).unwrap();
+        assert_eq!(cache.take_changed_keys(), ["1280:https://cdn/photo"]);
+        cache.retry("1280:https://cdn/failed".into());
+        assert_eq!(cache.take_changed_keys(), ["1280:https://cdn/failed"]);
+        cache.retry("1280:https://cdn/failed".into());
+        assert!(cache.take_changed_keys().is_empty());
+
+        cache.activate(Some(("deployment".into(), "bob".into())));
+        assert!(!cache.complete(&pending, Some(("stale", 1))));
+        assert!(cache.take_changed_keys().is_empty());
+    }
+
+    #[test]
     fn failure_requires_retry_and_entry_pending_and_byte_limits_are_bounded() {
         let mut cache = cache();
         let failed = cache.reserve("failed".into()).unwrap();
         cache.complete(&failed, None);
         assert_eq!(cache.state("failed"), ImageLoadState::Failed);
         assert!(cache.reserve("failed".into()).is_none());
-        cache.retry("failed");
+        cache.retry("failed".into());
         assert!(cache.reserve("failed".into()).is_some());
         let oversized = cache.reserve("huge".into()).unwrap();
         assert!(cache.reserve("excess".into()).is_none());

@@ -1,5 +1,8 @@
 //! Bridge the call worker's authoritative state and operations to the native card.
-use super::super::video::{to_bgra, viewer::FrameFeed};
+use super::super::{
+    video::{to_bgra, viewer::FrameFeed},
+    window_open::{close_window, PendingWindow},
+};
 use super::{
     player_window, MusicActions, MusicCard, MusicCommand, MusicQueueItem, MusicSeek, MusicSnapshot,
 };
@@ -45,6 +48,7 @@ pub(in crate::features::voice) struct Music {
     card: Option<(Entity<MusicCard>, Subscription)>,
     frames: watch::Receiver<Option<Arc<RenderImage>>>,
     detached: Option<Detached>,
+    pending_detached: Option<(u64, PendingWindow)>,
 }
 
 struct Detached {
@@ -65,15 +69,21 @@ impl Music {
             card: None,
             frames,
             detached: None,
+            pending_detached: None,
         }
     }
 
     pub fn set_playback(&mut self, playback: Playback, cx: &mut App) {
-        if !playback.active || playback.mode != MediaMode::Video {
+        self.playback = playback;
+        if self.can_detach() {
+            self.sync_detached(cx);
+        } else {
             self.close_detached(cx);
         }
-        self.playback = playback;
-        self.sync_detached(cx);
+    }
+
+    fn can_detach(&self) -> bool {
+        self.playback.active && self.playback.mode == MediaMode::Video
     }
 
     fn snapshot(
@@ -112,7 +122,15 @@ impl Music {
         let Some(detached) = &self.detached else {
             return;
         };
-        let previous = &detached.card.read(cx).snapshot;
+        let next = self.detached_snapshot(&detached.card.read(cx).snapshot);
+        let _ = detached.window.update(cx, |_, window, cx| {
+            detached
+                .card
+                .update(cx, |card, cx| card.set_snapshot(next, window, cx));
+        });
+    }
+
+    fn detached_snapshot(&self, previous: &MusicSnapshot) -> MusicSnapshot {
         let same_item = previous.current_id == self.playback.current_item_id;
         let queue = self
             .playback
@@ -132,23 +150,19 @@ impl Music {
                 }
             })
             .collect();
-        let next = self.snapshot(
+        self.snapshot(
             same_item.then(|| previous.requester_name.clone()).flatten(),
             same_item.then(|| previous.artwork.clone()).flatten(),
             queue,
-        );
-        let _ = detached.window.update(cx, |_, window, cx| {
-            detached
-                .card
-                .update(cx, |card, cx| card.set_snapshot(next, window, cx));
-        });
+        )
     }
 
-    fn close_detached(&mut self, cx: &mut App) {
+    pub(in crate::features::voice) fn close_detached(&mut self, cx: &mut App) {
+        if let Some((_, pending)) = self.pending_detached.take() {
+            pending.cancel(|handle| close_window(handle, cx));
+        }
         if let Some(detached) = self.detached.take() {
-            let _ = detached
-                .window
-                .update(cx, |_, window, _| window.remove_window());
+            close_window(detached.window, cx);
         }
     }
 
@@ -168,6 +182,18 @@ impl Voice {
             && self
                 .roster_state()
                 .is_some_and(|state| state.phase == VoicePhase::Connected)
+    }
+
+    fn music_action_is_current(&self, id: u64, detached_id: Option<u64>) -> bool {
+        self.music_call_is_current(id)
+            && detached_id.is_none_or(|detached_id| {
+                self.call.as_ref().is_some_and(|call| {
+                    call.music
+                        .detached
+                        .as_ref()
+                        .is_some_and(|view| view.id == detached_id)
+                })
+            })
     }
 
     pub(crate) fn request_media(
@@ -269,7 +295,7 @@ impl Voice {
         let call_id = self.call.as_ref()?.music.id;
         let create_card = self.call.as_ref()?.music.card.is_none();
         if create_card {
-            let actions = self.media_actions(call_id, true, cx);
+            let actions = self.media_actions(call_id, None, cx);
             let gain = self.listening.gains.music_listening_gain();
             let video = self.call.as_ref()?.music.frames.clone();
             let card = cx.new(|cx| MusicCard::new(gain, actions, window, cx));
@@ -351,14 +377,14 @@ impl Voice {
         Some(card)
     }
 
-    fn media_actions(&self, id: u64, inline: bool, cx: &Context<Self>) -> MusicActions {
+    fn media_actions(&self, id: u64, detached_id: Option<u64>, cx: &Context<Self>) -> MusicActions {
         let weak = cx.weak_entity();
-        let control = action(weak.clone(), id, Operation::Control);
-        let seek = action(weak.clone(), id, Operation::Seek);
+        let control = action(weak.clone(), id, detached_id, Operation::Control);
+        let seek = action(weak.clone(), id, detached_id, Operation::Seek);
         let gain_voice = weak.clone();
         let volume = Rc::new(move |gain, _: &mut Window, cx: &mut App| {
             let _ = gain_voice.update(cx, |voice, cx| {
-                if voice.music_call_is_current(id) {
+                if voice.music_action_is_current(id, detached_id) {
                     voice.set_music_gain(gain, cx);
                 }
             });
@@ -370,6 +396,9 @@ impl Voice {
                     let weak = request_voice.clone();
                     move |window, cx| {
                         let _ = weak.update(cx, |voice, cx| {
+                            if !voice.music_action_is_current(id, detached_id) {
+                                return;
+                            }
                             let Ok(result) =
                                 voice.start_music(id, Operation::Add(mode, url.clone()), cx)
                             else {
@@ -380,14 +409,14 @@ impl Voice {
                                     return;
                                 }
                                 let _ = this.update_in(cx, |this, window, cx| {
-                                    if !this.music_call_is_current(id) {
+                                    if !this.music_action_is_current(id, detached_id) {
                                         return;
                                     }
                                     let Some(music) = this.call.as_ref().map(|call| &call.music)
                                     else {
                                         return;
                                     };
-                                    let card = if inline {
+                                    let card = if detached_id.is_none() {
                                         music.card.as_ref().map(|(card, _)| card)
                                     } else {
                                         music
@@ -411,7 +440,7 @@ impl Voice {
                 });
             },
         );
-        let detach: Option<super::Handler<()>> = inline.then(|| {
+        let detach: Option<super::Handler<()>> = detached_id.is_none().then(|| {
             Rc::new(move |(), window: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |voice, cx| voice.detach_media(id, window, cx));
             }) as super::Handler<()>
@@ -426,44 +455,43 @@ impl Voice {
     }
 
     fn detach_media(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.music_call_is_current(id) {
+        if !self.music_call_is_current(id) || !modules::playback_available(cx) {
             return;
         }
-        let music = &self.call.as_ref().unwrap().music;
-        if !music.playback.active || music.playback.mode != MediaMode::Video {
+        let music = &mut self.call.as_mut().unwrap().music;
+        if !music.can_detach() || music.card.is_none() || music.pending_detached.is_some() {
             return;
         }
         if let Some(detached) = &music.detached {
-            let _ = detached
+            if detached
                 .window
-                .update(cx, |_, window, _| window.activate_window());
-            return;
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            music.detached = None;
         }
-        let Some(initial) = music
-            .card
-            .as_ref()
-            .map(|(card, _)| card.read(cx).snapshot.clone())
-        else {
-            return;
-        };
         let detached_id = next_call();
         let frames = music.frames.clone();
-        let actions = self.media_actions(id, false, cx);
+        let actions = self.media_actions(id, Some(detached_id), cx);
         let gain = self.listening.gains.music_listening_gain();
         let weak = cx.weak_entity();
+        let closing_voice = weak.clone();
         let display = window.display(cx).map(|display| display.id());
-        let opened = player_window::open(
+        let pending = player_window::open(
             display,
             frames,
             gain,
             actions,
             move |cx| {
-                let _ = weak.update(cx, |voice, cx| {
-                    if let Some(music) = voice.call.as_mut().map(|call| &mut call.music) {
+                let _ = closing_voice.update(cx, |voice, cx| {
+                    if let Some(call) = voice.call.as_mut().filter(|call| call.music.id == id) {
+                        let music = &mut call.music;
                         if music
                             .detached
                             .as_ref()
-                            .is_some_and(|detached| detached.id == detached_id)
+                            .is_some_and(|view| view.id == detached_id)
                         {
                             music.detached = None;
                             cx.notify();
@@ -471,23 +499,68 @@ impl Voice {
                     }
                 });
             },
+            move |result, cx| {
+                weak.update(cx, |voice, cx| {
+                    voice.finish_detach(id, detached_id, result, cx)
+                })
+                .unwrap_or(false)
+            },
             cx,
         );
-        let music = &mut self.call.as_mut().unwrap().music;
-        match opened {
-            Ok((handle, card)) => {
-                let _ = handle.update(cx, |_, window, cx| {
-                    card.update(cx, |card, cx| card.set_snapshot(initial, window, cx));
-                });
-                music.detached = Some(Detached {
-                    id: detached_id,
-                    window: handle,
-                    card,
-                });
-            }
-            Err(_) => music.control_error = Some(t("voice.videoWindowFailed")),
+        self.call.as_mut().unwrap().music.pending_detached = Some((detached_id, pending));
+    }
+
+    fn finish_detach(
+        &mut self,
+        id: u64,
+        detached_id: u64,
+        result: gpui_kit::Result<(AnyWindowHandle, Entity<MusicCard>)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.music_call_is_current(id) && modules::playback_available(cx);
+        let Some(call) = self.call.as_mut().filter(|call| call.music.id == id) else {
+            return false;
+        };
+        let music = &mut call.music;
+        if !music
+            .pending_detached
+            .as_ref()
+            .is_some_and(|(pending_id, _)| *pending_id == detached_id)
+        {
+            return false;
         }
+        music.pending_detached = None;
+        if !current || !music.can_detach() {
+            return false;
+        }
+        let Some((inline, _)) = &music.card else {
+            return false;
+        };
+        let (handle, card) = match result {
+            Ok(opened) => opened,
+            Err(error) => {
+                eprintln!("voice music player: {error}");
+                music.control_error = Some(t("voice.videoWindowFailed"));
+                cx.notify();
+                return false;
+            }
+        };
+        let initial = music.detached_snapshot(&inline.read(cx).snapshot);
+        if handle
+            .update(cx, |_, window, cx| {
+                card.update(cx, |card, cx| card.set_snapshot(initial, window, cx));
+            })
+            .is_err()
+        {
+            return false;
+        }
+        music.detached = Some(Detached {
+            id: detached_id,
+            window: handle,
+            card,
+        });
         cx.notify();
+        true
     }
 
     pub(crate) fn music_playlist(&self, theme: Theme, cx: &App) -> Option<AnyElement> {
@@ -529,12 +602,17 @@ fn seconds(value: u64) -> u32 {
 fn action<T: 'static>(
     weak: WeakEntity<Voice>,
     id: u64,
+    detached_id: Option<u64>,
     operation: fn(T) -> Operation,
 ) -> Rc<dyn Fn(T, &mut Window, &mut App)> {
     Rc::new(move |value, _, cx| {
         let weak = weak.clone();
         cx.defer(move |cx| {
-            let _ = weak.update(cx, |voice, cx| voice.start_music(id, operation(value), cx));
+            let _ = weak.update(cx, |voice, cx| {
+                if voice.music_action_is_current(id, detached_id) {
+                    let _ = voice.start_music(id, operation(value), cx);
+                }
+            });
         });
     })
 }
@@ -617,5 +695,33 @@ async fn execute(room: &VoiceSession, operation: Operation) -> Result<(), String
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Music, MusicSnapshot};
+    use stonks_core::voice::MediaMode;
+    use tokio::sync::{mpsc, watch};
+
+    #[test]
+    fn detach_uses_current_playback_even_if_inline_snapshot_is_older() {
+        let mut music = Music::new(mpsc::channel(1).0, watch::channel(None).1);
+        let inline = MusicSnapshot {
+            current_id: Some("previous".into()),
+            requester_name: Some("previous requester".into()),
+            ..MusicSnapshot::default()
+        };
+        music.playback.active = true;
+        music.playback.mode = MediaMode::Video;
+        music.playback.current_item_id = Some("now playing".into());
+        music.playback.title = "New video".into();
+        music.playback.elapsed_seconds = 17;
+        let initial = music.detached_snapshot(&inline);
+        assert!(initial.active);
+        assert_eq!(initial.current_id.as_deref(), Some("now playing"));
+        assert_eq!(initial.title, "New video");
+        assert_eq!(initial.elapsed_seconds, 17);
+        assert_eq!(initial.requester_name, None);
     }
 }

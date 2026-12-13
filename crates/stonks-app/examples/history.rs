@@ -116,7 +116,7 @@ impl Render for Preview {
 fn main() {
     gpui_kit::application().run(|cx| {
         fonts::register(cx);
-        cx.open_window(
+        let open = cx.open_window(
             WindowOptions {
                 app_id: Some("stonks-history-preview".into()),
                 ..Default::default()
@@ -134,8 +134,11 @@ fn main() {
                     }
                 })
             },
-        )
-        .expect("history preview window");
-        cx.activate(true);
+        );
+        cx.spawn(async move |cx| {
+            open.await.expect("history preview window");
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
 }

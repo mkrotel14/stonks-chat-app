@@ -16,7 +16,17 @@ use super::{Status, Updater};
 const TITLE: &str = "Updating Stonks Chat";
 const BRAND: &[u8] = include_bytes!("../../../launcher/com.rdxlabs.stonks.gpui.png");
 
-struct ProgressWindow(AnyWindowHandle);
+enum ProgressWindow {
+    Closed,
+    Opening {
+        task: Task<()>,
+    },
+    Open {
+        handle: AnyWindowHandle,
+        opener: AnyWindowHandle,
+    },
+    ShuttingDown,
+}
 impl Global for ProgressWindow {}
 
 /// Call from the manual install path before starting the attempt. The updater
@@ -27,19 +37,47 @@ pub(super) fn open(window: &mut Window, cx: &mut App) {
     };
     let opener = window.window_handle();
     let display_id = window.display(cx).map(|display| display.id());
-    // GPUI draws a new window synchronously. Defer until the parent has
-    // returned the updater entity to the app and published the initial phase.
-    cx.defer(move |cx| {
-        if let Some(handle) = cx.try_global::<ProgressWindow>().map(|slot| slot.0) {
-            if handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-            {
+    if cx.try_global::<ProgressWindow>().is_none() {
+        cx.set_global(ProgressWindow::Closed);
+        cx.on_window_closed(|cx, id| {
+            let ProgressWindow::Open { handle, opener } = *cx.global::<ProgressWindow>() else {
+                return;
+            };
+            if handle.window_id() != id {
                 return;
             }
+            *cx.global_mut::<ProgressWindow>() = ProgressWindow::Closed;
+            cx.defer(move |cx| {
+                if matches!(cx.global::<ProgressWindow>(), ProgressWindow::Closed) {
+                    let _ = opener.update(cx, |_, window, _| window.activate_window());
+                }
+            });
+        })
+        .detach();
+        cx.on_app_quit(|cx| {
+            *cx.global_mut::<ProgressWindow>() = ProgressWindow::ShuttingDown;
+            std::future::ready(())
+        })
+        .detach();
+    }
+    // Let begin_install return the updater to the app before activating an
+    // existing window or drawing a new one with the initial install phase.
+    cx.defer(move |cx| {
+        match cx.global::<ProgressWindow>() {
+            ProgressWindow::Opening { .. } | ProgressWindow::ShuttingDown => return,
+            ProgressWindow::Open { handle, .. } => {
+                let handle = *handle;
+                if handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            ProgressWindow::Closed => {}
         }
         let bounds = Bounds::centered(display_id, size(px(400.), px(320.)), cx);
-        match gpui_kit::open_window(
+        let opening = gpui_kit::open_window(
             WindowOptions {
                 app_id: Some("stonks-chat-gpui".into()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -51,11 +89,32 @@ pub(super) fn open(window: &mut Window, cx: &mut App) {
                 ..Default::default()
             },
             cx,
-            |window, cx| cx.new(|cx| Progress::new(updater, opener, window, cx)),
-        ) {
-            Ok((handle, _)) => cx.set_global(ProgressWindow(handle)),
-            Err(error) => eprintln!("Could not open the update progress window: {error:#}"),
-        }
+            move |window, cx| {
+                // Publish the handle before the first draw; a fast failure can be
+                // dismissed before the outer task receives the opened window.
+                let task = std::mem::replace(
+                    cx.global_mut::<ProgressWindow>(),
+                    ProgressWindow::Open {
+                        handle: window.window_handle(),
+                        opener,
+                    },
+                );
+                // The builder runs inside the open task. Do not cancel it here.
+                if let ProgressWindow::Opening { task } = task {
+                    task.detach();
+                }
+                cx.new(|cx| Progress::new(updater, window, cx))
+            },
+        );
+        let task = cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                cx.update(|cx| {
+                    *cx.global_mut::<ProgressWindow>() = ProgressWindow::Closed;
+                });
+                eprintln!("Could not open the update progress window: {error:#}");
+            }
+        });
+        *cx.global_mut::<ProgressWindow>() = ProgressWindow::Opening { task };
     });
 }
 
@@ -165,31 +224,12 @@ struct Progress {
 }
 
 impl Progress {
-    fn new(
-        updater: Entity<Updater>,
-        opener: AnyWindowHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(updater: Entity<Updater>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title(TITLE);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let close_updater = updater.clone();
         window.on_window_should_close(cx, move |_, cx| Self::allow_close(&close_updater, cx));
-
-        let handle = window.window_handle();
-        cx.on_release(move |_, cx| {
-            if cx
-                .try_global::<ProgressWindow>()
-                .is_some_and(|slot| slot.0 == handle)
-            {
-                cx.remove_global::<ProgressWindow>();
-                cx.defer(move |cx| {
-                    let _ = opener.update(cx, |_, window, _| window.activate_window());
-                });
-            }
-        })
-        .detach();
 
         Self {
             _status: cx.observe(&updater, |_, _, cx| cx.notify()),

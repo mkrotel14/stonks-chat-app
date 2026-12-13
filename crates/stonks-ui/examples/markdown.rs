@@ -105,7 +105,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             fonts::register(cx);
-            cx.open_window(
+            let open = cx.open_window(
                 WindowOptions {
                     app_id: Some("stonks-markdown-preview".into()),
                     window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -122,8 +122,11 @@ fn main() {
                         compact: std::env::args().any(|arg| arg == "--compact"),
                     })
                 },
-            )
-            .expect("preview window");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                open.await.expect("preview window");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }

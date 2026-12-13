@@ -1,9 +1,6 @@
 //! Timeline list layout, scroll positioning, and viewport rendering.
 
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::{collections::HashSet, rc::Rc};
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -16,7 +13,7 @@ use stonks_ui::{
 
 use super::super::{attachment_url, OpenImage, RevealMedia, Timeline, TimelineEvent};
 use super::row::RowRenderer;
-use super::{author, embeds, layout, media, navigation, outgoing};
+use super::{embeds, layout, navigation, outgoing, projections};
 
 impl Timeline {
     pub fn set_insets(&mut self, insets: f32, _cx: &mut Context<Self>) {
@@ -265,45 +262,50 @@ impl Render for Timeline {
                     .ok();
             })
         });
-        // Keep image ownership near the viewport as the history grows.
-        let anchor = self.list.logical_scroll_top().item_ix.saturating_sub(1);
-        let autumn = self
-            .session
-            .read(cx)
+
+        let session = self.session.read(cx);
+        let autumn = session
             .server
             .as_ref()
             .and_then(|server| server.endpoints.autumn.clone());
-        let author_headers = self
-            .session
-            .read(cx)
-            .snapshot
-            .as_ref()
-            .map(|snapshot| {
-                self.messages
-                    .iter()
-                    .map(|message| message.author_id.as_str())
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .map(|id| {
-                        (
-                            id.to_owned(),
-                            author::header(
-                                snapshot,
-                                self.channel_id.as_deref().unwrap_or_default(),
-                                id,
-                                autumn.as_deref(),
-                            ),
-                        )
-                    })
-                    .collect::<HashMap<_, _>>()
-            })
-            .unwrap_or_default();
-        if author_headers != self.author_headers {
-            self.author_headers = author_headers.clone();
-            self.list.remeasure_items(1..self.list.item_count());
+        let has_outgoing = self.outgoing_count() > 0;
+        let (metadata, active_keys) =
+            projections::Cache::with_window(window, cx.entity_id(), |projections| {
+                let channel = self.channel_id.as_deref();
+                projections.set_scope(self.generation, channel);
+                let metadata = if self.messages.is_empty() && !has_outgoing {
+                    projections.clear_metadata();
+                    None
+                } else {
+                    Some(projections.metadata(
+                        channel,
+                        session.snapshot.as_ref(),
+                        autumn.as_deref(),
+                        &self.messages,
+                    ))
+                };
+                let active_keys = projections.playable.update(
+                    &self.messages,
+                    display_embeds,
+                    &self.revealed_spoilers,
+                );
+                (metadata, active_keys)
+            });
+        match &metadata {
+            Some(metadata) if metadata.author_headers != self.author_headers => {
+                self.author_headers.clone_from(&metadata.author_headers);
+                self.list.remeasure_items(1..self.list.item_count());
+            }
+            None if !self.author_headers.is_empty() => {
+                self.author_headers.clear();
+                self.list.remeasure_items(1..self.list.item_count());
+            }
+            _ => {}
         }
-        let outgoing_author = if self.outgoing_count() > 0 {
-            outgoing::Author::current(self.session.read(cx))
+        // Keep image ownership near the viewport as the history grows.
+        let anchor = self.list.logical_scroll_top().item_ix.saturating_sub(1);
+        let outgoing_author = if has_outgoing {
+            outgoing::Author::current(session)
         } else {
             outgoing::Author::default()
         };
@@ -388,8 +390,9 @@ impl Render for Timeline {
             })
             .collect::<Vec<_>>();
         sources.extend(
-            author_headers
-                .values()
+            metadata
+                .iter()
+                .flat_map(|metadata| metadata.author_headers.values())
                 .filter_map(|header| header.role_icon_url.clone())
                 .map(|url| (url, 34)),
         );
@@ -418,12 +421,11 @@ impl Render for Timeline {
         self.images
             .update(cx, |images, _| images.set_sources("timeline", sources));
         let available_width = (f32::from(window.viewport_size().width) - self.insets).max(1.);
-        let active_keys =
-            media::playable_keys(&self.messages, display_embeds, &self.revealed_spoilers);
+
         self.players
             .update(cx, |players, cx| players.retain_keys(&active_keys, cx));
         let mentioned_user = self.mentioned_user_view(theme, cx);
-        if self.messages.is_empty() && self.outgoing_count() == 0 {
+        let Some(metadata) = metadata else {
             let state = layout::empty_state(
                 self.channel_id.is_some(),
                 self.loading,
@@ -462,66 +464,11 @@ impl Render for Timeline {
                 .child(empty)
                 .children(mentioned_user)
                 .into_any_element();
-        }
+        };
 
         // GPUI's measured list handles variable heights and preserves its
         // logical anchor on prepend; uniform_list cannot represent these rows.
-        let mut users = Vec::new();
-        let mut channels = Vec::new();
-        let mut roles = Vec::new();
-        if let Some(snapshot) = self.session.read(cx).snapshot.as_ref() {
-            users = snapshot
-                .users
-                .iter()
-                .chain(std::iter::once(&snapshot.current_user))
-                .map(|user| {
-                    (
-                        user.id.clone(),
-                        user.display_name
-                            .clone()
-                            .unwrap_or_else(|| user.username.clone()),
-                    )
-                })
-                .collect();
-            channels = snapshot
-                .channels
-                .iter()
-                .map(|channel| {
-                    (
-                        channel.id.clone(),
-                        channel.name.clone().unwrap_or_else(|| {
-                            if channel.channel_type == "SavedMessages" {
-                                "saved-notes".into()
-                            } else {
-                                "conversation".into()
-                            }
-                        }),
-                    )
-                })
-                .collect();
-            let server_id = snapshot
-                .channels
-                .iter()
-                .find(|channel| Some(&channel.id) == self.channel_id.as_ref())
-                .and_then(|channel| channel.server.as_ref());
-            if let Some(server) = snapshot
-                .servers
-                .iter()
-                .find(|server| Some(&server.id) == server_id)
-            {
-                roles = server
-                    .roles
-                    .iter()
-                    .map(|(id, role)| (id.clone(), role.name.clone(), role.colour.clone()))
-                    .collect();
-            }
-        }
-        // History can contain authors absent from the gateway snapshot.
-        for message in &self.messages {
-            if !users.iter().any(|(id, _)| id == &message.author_id) {
-                users.push((message.author_id.clone(), message.author_name.clone()));
-            }
-        }
+
         let timeline = cx.entity().downgrade();
         let on_spoiler_hover: SpoilerHover = Rc::new(move |key, hovered, cx| {
             timeline
@@ -594,10 +541,7 @@ impl Render for Timeline {
         };
         let renderer = RowRenderer {
             theme,
-            users,
-            channels,
-            roles,
-            author_headers,
+            metadata,
             outgoing_author,
             on_spoiler_hover,
             inline_actions,
@@ -620,7 +564,7 @@ impl Render for Timeline {
                     if let Some(row) = this.outgoing_row(item) {
                         return renderer.render_outgoing(this, row, cx);
                     }
-                    renderer.render(this, item, cx)
+                    this.render_image_row(item, cx, |this, cx| renderer.render(this, item, cx))
                 })
                 .unwrap_or_else(|_| div().into_any_element())
         })

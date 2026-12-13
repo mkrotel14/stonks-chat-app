@@ -18,7 +18,7 @@ use stonks_ui::{
 };
 
 use super::media::image_viewer::ViewerImage;
-use crate::shared::images::{attachment_url, Images};
+use crate::shared::images::{attachment_url, ImageChange, Images};
 pub type OpenImage = Rc<dyn Fn(ViewerImage, &mut Window, &mut App)>;
 pub enum TimelineEvent {
     OpenImage(ViewerImage),
@@ -37,6 +37,7 @@ use crate::session::{Session, SessionEvent};
 pub type RevealMedia = Rc<dyn Fn(String, &mut App)>;
 
 mod history;
+mod image_rows;
 mod message_actions;
 mod outbox;
 mod presentation;
@@ -108,6 +109,7 @@ pub struct Timeline {
     mention_focus: FocusHandle,
     revealed_spoilers: HashSet<String>,
     images: Entity<Images>,
+    image_rows: Option<image_rows::ImageRows>,
     playback: Entity<MediaPlayback>,
     players: Entity<MediaPlayers>,
     reactions: Entity<Reactions>,
@@ -115,13 +117,93 @@ pub struct Timeline {
     _reactions: Subscription,
     _reaction_state: Subscription,
     _player_layout: Subscription,
-    _images_observe: Subscription,
+    _image_changes: Subscription,
     _subscription: Subscription,
     _session_observe: Subscription,
     _activation: Subscription,
 }
 
 impl Timeline {
+    /// Wrap the measured list's message row callback (including overdraw).
+    /// Capturing here retains dependencies for rows that later go offscreen.
+    fn render_image_row<T>(
+        &mut self,
+        item: usize,
+        cx: &mut Context<Self>,
+        render: impl FnOnce(&Self, &mut Context<Self>) -> T,
+    ) -> T {
+        let Some(message) = item
+            .checked_sub(1)
+            .and_then(|index| self.messages.get(index))
+        else {
+            return render(self, cx);
+        };
+        self.images.update(cx, |images, _| images.begin_reads());
+        let row = render(self, cx);
+        let reads = self.images.update(cx, |images, _| images.end_reads());
+        self.image_rows
+            .get_or_insert_with(Default::default)
+            .record(&message.id, reads);
+        row
+    }
+
+    fn has_paint_image(&self, urls: &[String], cx: &App) -> bool {
+        let images = self.images.read(cx);
+        // Late-bound inline emoji and reaction tooltips, the outgoing
+        // avatar, and the mentioned-user popover only need to repaint.
+        urls.iter().any(|url| {
+            images.has_source(
+                mentioned_user::SOURCE_SCOPE,
+                url,
+                mentioned_user::AVATAR_EDGE,
+            ) || [48, 64, 80]
+                .into_iter()
+                .any(|edge| images.has_source("timeline", url, edge))
+        })
+    }
+
+    fn image_changed(&mut self, change: &ImageChange, cx: &mut Context<Self>) {
+        let (repaint, ranges) = match (change, &self.image_rows) {
+            (ImageChange::RetryAvailable(urls), rows) => (
+                urls.as_ref().is_none_or(|urls| {
+                    rows.as_ref()
+                        .map_or(!self.messages.is_empty(), |rows| rows.reads_any(urls))
+                        || self.has_paint_image(urls, cx)
+                }),
+                Vec::new(),
+            ),
+            (ImageChange::Urls(urls), Some(rows)) => {
+                let (repaint, ranges) = rows.affected(urls, |id| {
+                    self.messages
+                        .binary_search_by(|message| message.id.as_str().cmp(id))
+                        .ok()
+                        .map(|index| index + 1)
+                });
+                (repaint || self.has_paint_image(urls, cx), ranges)
+            }
+            (ImageChange::Urls(urls), None) if self.messages.is_empty() => {
+                (self.has_paint_image(urls, cx), Vec::new())
+            }
+            // Identity changes can remove any representation. Until the row
+            // renderer has registered reads, don't assume the index is complete.
+            _ => {
+                let count = self.list.item_count();
+                (true, (count > 1).then_some(1..count).into_iter().collect())
+            }
+        };
+        if !ranges.is_empty() {
+            if self.pinned_to_bottom && self.jump_target.is_none() {
+                self.list.set_follow_mode(FollowMode::Tail);
+            }
+            for range in ranges {
+                self.list.remeasure_items(range);
+            }
+        }
+        if repaint {
+            cx.notify();
+        }
+    }
+
     pub fn invalidate_emojis(&mut self, cx: &mut Context<Self>) {
         self.reactions
             .update(cx, |reactions, cx| reactions.invalidate_emojis(cx));
@@ -442,12 +524,8 @@ impl Timeline {
                     .ok();
             });
         });
-        let images_observe = cx.observe(&images, |this, _, cx| {
-            if this.pinned_to_bottom && this.jump_target.is_none() {
-                this.list.set_follow_mode(FollowMode::Tail);
-            }
-            this.list.remeasure_items(1..this.list.item_count());
-            cx.notify();
+        let image_changes = cx.subscribe(&images, |this, _, change, cx| {
+            this.image_changed(change, cx);
         });
         let session_observe = cx.observe(&session, |this, session, cx| {
             if session.read(cx).snapshot.is_none() {
@@ -552,6 +630,7 @@ impl Timeline {
             mention_focus: cx.focus_handle(),
             revealed_spoilers: HashSet::new(),
             images,
+            image_rows: None,
             playback,
             players,
             reactions,
@@ -559,7 +638,7 @@ impl Timeline {
             _reactions: reaction_subscription,
             _reaction_state: reaction_state,
             _player_layout: player_layout,
-            _images_observe: images_observe,
+            _image_changes: image_changes,
             _subscription: subscription,
             _session_observe: session_observe,
             _activation: activation,
@@ -644,6 +723,7 @@ impl Timeline {
         self.can_read_history = false;
         self.pinned_to_bottom = true;
         self.messages.clear();
+        self.image_rows = None;
         self.painted_rows.clear();
         self.cancel_send_motion();
         self.revealed_spoilers.clear();
@@ -781,6 +861,9 @@ impl Timeline {
                     if let Some(index) = self.messages.iter().position(|message| message.id == id) {
                         removed = true;
                         self.messages.remove(index);
+                        if let Some(rows) = &mut self.image_rows {
+                            rows.remove(id);
+                        }
                         self.list.splice(index + 1..index + 2, 0);
                         if index + 1 < self.list.item_count() {
                             self.list.remeasure_items(index + 1..index + 2);

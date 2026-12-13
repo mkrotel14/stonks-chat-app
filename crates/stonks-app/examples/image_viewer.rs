@@ -283,7 +283,7 @@ fn main() {
                 Theme::dark()
             }));
             let compact = std::env::args().any(|arg| arg == "--compact");
-            gpui_kit::open_window(
+            let open = gpui_kit::open_window(
                 WindowOptions {
                     app_id: Some("stonks-image-viewer-preview".into()),
                     titlebar: Some(TitlebarOptions {
@@ -303,8 +303,11 @@ fn main() {
                 },
                 cx,
                 |_, cx| cx.new(Preview::new),
-            )
-            .expect("offline viewer window");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                open.await.expect("offline viewer window");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }
