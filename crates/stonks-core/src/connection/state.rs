@@ -730,11 +730,7 @@ impl ConnectionManager {
         }
     }
 
-    pub fn require_server_permission(
-        &self,
-        server_id: &str,
-        required: u64,
-    ) -> Result<(), String> {
+    pub fn require_server_permission(&self, server_id: &str, required: u64) -> Result<(), String> {
         let state = self
             .state
             .lock()

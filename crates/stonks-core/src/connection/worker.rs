@@ -76,15 +76,12 @@ impl Worker {
         };
         let event_type = event.event_type.clone();
         let event_data = event.data.clone();
-        let _ = self.manager.publish_gateway_event(
-            generation,
-            &event_type,
-            &event_data,
-            || {
+        let _ = self
+            .manager
+            .publish_gateway_event(generation, &event_type, &event_data, || {
                 self.events.gateway_event(event);
                 Ok(())
-            },
-        );
+            });
     }
 }
 
