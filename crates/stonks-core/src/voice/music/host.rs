@@ -12,19 +12,23 @@ use super::{
         BatchInsert, BatchInsertError, QueueFull, QueueInsert,
     },
     resolver::{
-        media_helper::{executable, local_arg, process, Helper, PLAYBACK_UNAVAILABLE},
+        media_helper::{
+            executable, local_arg, process, read_error_prefix, Helper, ToolFailure,
+            PLAYBACK_UNAVAILABLE,
+        },
         resolve_for_mode, ResolvedMedia,
     },
     runtime::MusicRuntime,
     transport::publish_packet,
     *,
 };
+use crate::shared_media::diagnostics;
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::atomic::Ordering,
 };
-use std::{io, path::Path, time::Duration};
+use std::{io, path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
 #[cfg(target_os = "linux")]
 use tokio::io::AsyncWriteExt;
@@ -303,12 +307,16 @@ async fn decoder_command(
         ])
         .await?;
     let mut command = process(ffmpeg);
-    command.args(args);
+    command.args(args).stderr(Stdio::piped());
     Ok(command)
 }
 
 enum PlaybackDecoder {
-    Audio(Child, ChildStdout),
+    Audio {
+        child: Child,
+        stdout: ChildStdout,
+        stderr: tokio::task::JoinHandle<Vec<u8>>,
+    },
     Video(video_decode::Decoder),
 }
 
@@ -317,7 +325,7 @@ enum Decoded {
     Video(u64, video_decode::Frame),
     End {
         failed: bool,
-        video_error: Option<String>,
+        message: Option<String>,
     },
 }
 
@@ -355,24 +363,49 @@ impl PlaybackDecoder {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("FFmpeg output pipe is missing"))?;
-        Ok(Self::Audio(child, stdout))
+        let stderr = tokio::spawn(read_error_prefix(
+            child.stderr.take().expect("stderr is piped"),
+        ));
+        Ok(Self::Audio {
+            child,
+            stdout,
+            stderr,
+        })
     }
 
     async fn read(&mut self, bytes: &mut [u8]) -> Decoded {
         match self {
-            Self::Audio(child, stdout) => match stdout.read(bytes).await {
-                Ok(n @ 1..) => Decoded::Pcm(n),
-                read => Decoded::End {
-                    failed: read.is_err()
-                        || child.wait().await.map_or(true, |status| !status.success()),
-                    video_error: None,
-                },
-            },
+            Self::Audio {
+                child,
+                stdout,
+                stderr,
+            } => {
+                let read = stdout.read(bytes).await;
+                if let Ok(n @ 1..) = read {
+                    return Decoded::Pcm(n);
+                }
+                if read.is_err() {
+                    let _ = child.start_kill();
+                }
+                let status = child.wait().await;
+                let failed =
+                    read.is_err() || status.as_ref().map_or(true, |status| !status.success());
+                let stderr = stderr.await.unwrap_or_default();
+                let message = failed.then(|| {
+                    let reason = ToolFailure::classify(&stderr);
+                    let exit = status.ok().and_then(|status| status.code());
+                    diagnostics::record(format_args!(
+                        "ffmpeg.audio_failed exit={exit:?} reason={reason:?}"
+                    ));
+                    reason.audio_message().to_owned()
+                });
+                Decoded::End { failed, message }
+            }
             Self::Video(decoder) => match decoder.next().await {
                 Ok(Some((position, frame))) => Decoded::Video(position, frame),
                 result => Decoded::End {
                     failed: result.is_err(),
-                    video_error: result.err().map(|error| error.to_string()),
+                    message: result.err().map(|error| error.to_string()),
                 },
             },
         }
@@ -472,6 +505,12 @@ async fn run_host(worker: HostWorker) {
     } else {
         None
     };
+    if mode == MediaMode::Music {
+        diagnostics::record(format_args!(
+            "playback.audio_monitor available={}",
+            local_output.is_some()
+        ));
+    }
     loop {
         // A track can finish (or fail during URL resolution) at the same moment
         // another participant adds to the queue. Drain those reliable commands
@@ -1175,7 +1214,10 @@ async fn run_host(worker: HostWorker) {
                         }
                     }
                     started = &mut decoder_startup, if decoder.is_none() => {
-                        let Ok(started) = started else {
+                        let started = match started {
+                            Ok(started) => started,
+                            Err(error) => {
+                            diagnostics::record(format_args!("ffmpeg.start_failed mode={mode:?} outcome={:?}", error.kind()));
                             if let Some((_, result)) = pending_seek_result.take() {
                                 let _ = result.send(Err(()));
                             }
@@ -1197,6 +1239,7 @@ async fn run_host(worker: HostWorker) {
                             )
                             .await;
                             break 'track;
+                            }
                         };
                         decoder = Some(started);
                         if is_video {
@@ -1232,7 +1275,7 @@ async fn run_host(worker: HostWorker) {
                                     }
                                 }
                             }
-                            Decoded::End { failed, video_error } => {
+                            Decoded::End { failed, message } => {
                             if let Some((_, result)) = pending_seek_result.take() {
                                 let _ = result.send(Err(()));
                             }
@@ -1240,6 +1283,9 @@ async fn run_host(worker: HostWorker) {
                             let ended_early = media.duration_seconds
                                 .is_some_and(|duration| elapsed_seconds.saturating_add(3) < duration);
                             ended_normally = !failed && !ended_early;
+                            if failed || ended_early || !produced_media {
+                                diagnostics::record(format_args!("playback.decoder_ended mode={mode:?} failed={failed} early={ended_early} produced_media={produced_media} elapsed_seconds={elapsed_seconds} retries={retries}"));
+                            }
                             if !is_video && (failed || ended_early) && retries < 3 {
                                 retries += 1;
                                 match resolve_for_mode(&requested, local_file, mode).await {
@@ -1251,16 +1297,21 @@ async fn run_host(worker: HostWorker) {
                                     Err(error) => final_error = error,
                                 }
                             }
-                            if is_video && !retrying && (failed || ended_early || !produced_media) && final_error.is_empty() {
-                                final_error = video_error.unwrap_or_else(|| {
-                                    if produced_media { "The video stream ended before playback was complete." }
-                                    else { "The video stream ended without producing any frames." }.into()
-                                });
+                            if !retrying && (failed || ended_early || !produced_media) && final_error.is_empty() {
+                                final_error = message.unwrap_or_else(|| match (is_video, produced_media) {
+                                    (true, true) => "The video stream ended before playback was complete.",
+                                    (true, false) => "The video stream ended without producing any frames.",
+                                    (false, true) => "The audio stream ended before playback was complete.",
+                                    (false, false) => "The audio stream ended without producing any audio.",
+                                }.into());
                             }
                             break;
                             }
                         };
                         if ready {
+                            if !produced_media {
+                                diagnostics::record(format_args!("playback.first_frame mode={mode:?}"));
+                            }
                             produced_media = true;
                             final_error.clear();
                         }
@@ -1295,7 +1346,10 @@ async fn run_host(worker: HostWorker) {
                         if pcm_len > 0 {
                             let pcm = bytes[..pcm_len].as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect::<Vec<_>>();
                             let command = if is_video { MusicPcmCommand::VideoSamples(pcm.clone()) } else { MusicPcmCommand::Samples(pcm.clone()) };
-                            if pcm_sender.send(command).await.is_err() { break; }
+                            if pcm_sender.send(command).await.is_err() {
+                                diagnostics::record(format_args!("playback.audio_publisher_closed mode={mode:?}"));
+                                break;
+                            }
                             if let Some(output) = &mut video_output {
                                 output.push(pcm);
                             } else if !is_video {
@@ -1529,6 +1583,31 @@ mod tests {
         .is_none());
         assert!(matches!(deferred.pop_front(), Some(MusicCommand::Remove(id)) if id == "queued"));
         assert!(matches!(deferred.pop_front(), Some(MusicCommand::Skip)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_decoder_reports_safe_error_when_process_fails_before_first_sample() {
+        let mut child = process(Path::new("/bin/sh"))
+            .args(["-c", "echo 'Server returned 403 Forbidden: https://example.test/?token=secret' >&2; exit 1"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = tokio::spawn(read_error_prefix(child.stderr.take().unwrap()));
+        let mut decoder = PlaybackDecoder::Audio {
+            child,
+            stdout,
+            stderr,
+        };
+        let mut pcm = [0; 960];
+        let result = tokio::time::timeout(Duration::from_secs(2), decoder.read(&mut pcm))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Decoded::End { failed: true, message: Some(message) }
+            if message == "The source server refused access to the audio stream.")
+        );
     }
 
     #[tokio::test]

@@ -186,6 +186,65 @@ pub(in crate::voice::music) async fn capture(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::voice::music) enum ToolFailure {
+    AccessDenied,
+    Unavailable,
+    TimedOut,
+    NoFormat,
+    UnsupportedCodec,
+    Other,
+}
+
+impl ToolFailure {
+    pub(in crate::voice::music) fn classify(stderr: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+        let has = |patterns: &[&str]| patterns.iter().any(|pattern| text.contains(pattern));
+        if has(&[
+            "403 forbidden",
+            "401 unauthorized",
+            "server returned 403",
+            "server returned 401",
+            "http error 403",
+            "http error 401",
+            "sign in to confirm",
+        ]) {
+            Self::AccessDenied
+        } else if has(&[
+            "404 not found",
+            "server returned 404",
+            "http error 404",
+            "video unavailable",
+        ]) {
+            Self::Unavailable
+        } else if has(&["timed out", "timeout"]) {
+            Self::TimedOut
+        } else if has(&[
+            "matches no streams",
+            "does not contain any stream",
+            "requested format is not available",
+            "no video formats found",
+        ]) {
+            Self::NoFormat
+        } else if text.contains("decoder") && text.contains("not found") {
+            Self::UnsupportedCodec
+        } else {
+            Self::Other
+        }
+    }
+
+    pub(in crate::voice::music) fn audio_message(self) -> &'static str {
+        match self {
+            Self::AccessDenied => "The source server refused access to the audio stream.",
+            Self::Unavailable => "The audio stream is no longer available on the source server.",
+            Self::TimedOut => "The audio stream timed out while loading.",
+            Self::NoFormat => "This source does not contain a playable audio track.",
+            Self::UnsupportedCodec => "The installed FFmpeg cannot decode this audio format.",
+            Self::Other => "Could not decode this audio stream. Try another URL or file.",
+        }
+    }
+}
+
 pub(in crate::voice::music) async fn read_error_prefix(
     mut input: impl AsyncRead + Unpin,
 ) -> Vec<u8> {
@@ -250,6 +309,22 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn diagnostic_categories_do_not_echo_tool_output() {
+        let secret = b"[https] HTTP error 403 Forbidden: https://example.test/stream?token=private";
+        let category = ToolFailure::classify(secret);
+        assert_eq!(category, ToolFailure::AccessDenied);
+        assert!(!category.audio_message().contains("private"));
+        assert_eq!(
+            ToolFailure::classify(b"Output file does not contain any stream"),
+            ToolFailure::NoFormat
+        );
+        assert_eq!(
+            ToolFailure::classify(b"unrecognized private detail"),
+            ToolFailure::Other
         );
     }
 

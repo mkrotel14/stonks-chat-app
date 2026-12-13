@@ -3,11 +3,12 @@
 pub(super) mod media_helper;
 
 use self::media_helper::{
-    capture, executable, process, Helper, MAX_EXTRACTOR_BYTES, YOUTUBE_UNAVAILABLE,
+    capture, executable, process, Helper, ToolFailure, MAX_EXTRACTOR_BYTES, YOUTUBE_UNAVAILABLE,
 };
 use super::protocol::{public_source_url, MediaMode, MAX_QUEUE_ITEMS};
+use crate::shared_media::diagnostics;
 use serde::Deserialize;
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, process::Stdio, time::Duration};
 
 #[derive(Clone, Deserialize)]
 pub(super) struct ResolvedMedia {
@@ -129,18 +130,23 @@ pub(super) async fn resolve_for_mode(
         });
     }
 
-    let helper = Helper::connect().await.map_err(|_| YOUTUBE_UNAVAILABLE)?;
-    let deno = executable("deno").map_err(|_| YOUTUBE_UNAVAILABLE)?;
-    let deno = deno.to_str().ok_or(YOUTUBE_UNAVAILABLE)?;
     let mode_arg = match mode {
         MediaMode::Music => "music",
         MediaMode::Video => "video",
     };
-    let args = helper
-        .plan(&["plan-youtube", mode_arg, deno, requested])
+    let (helper, deno) = youtube_tools(mode_arg).await?;
+    let mut args = helper
+        .plan(&["plan-youtube", mode_arg, &deno, requested])
         .await
-        .map_err(|_| "The media resolver is unavailable.")?;
-    let raw = extract_metadata(args, Duration::from_secs(45))
+        .map_err(|error| {
+            diagnostics::record(format_args!(
+                "helper.youtube_plan mode={mode_arg} outcome={:?}",
+                error.kind()
+            ));
+            "The media resolver is unavailable."
+        })?;
+    ensure_format_check(&mut args);
+    let raw = extract_metadata(args, Duration::from_secs(45), mode_arg)
         .await
         .map_err(|error| match error {
             ExtractError::Timeout => "The media resolver timed out.",
@@ -148,7 +154,7 @@ pub(super) async fn resolve_for_mode(
             ExtractError::Failed if mode == MediaMode::Video => "Could not find a playable YouTube video stream. The source may be unavailable or restricted.",
             ExtractError::Failed => "The media resolver could not load this track.",
         })?;
-    helper
+    let media = helper
         .parse(
             &["parse-youtube", mode_arg, requested],
             &raw,
@@ -158,8 +164,44 @@ pub(super) async fn resolve_for_mode(
                 "The media resolver did not return a video stream.",
             ],
         )
-        .await
-        .map_err(str::to_owned)
+        .await;
+    diagnostics::record(format_args!(
+        "helper.youtube_metadata mode={mode_arg} valid={}",
+        media.is_ok()
+    ));
+    media.map_err(str::to_owned)
+}
+
+async fn youtube_tools(mode: &'static str) -> Result<(Helper, String), &'static str> {
+    let helper = Helper::connect().await.map_err(|error| {
+        diagnostics::record(format_args!(
+            "helper.connect mode={mode} outcome={:?}",
+            error.kind()
+        ));
+        YOUTUBE_UNAVAILABLE
+    })?;
+    let deno = executable("deno")
+        .and_then(|path| {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
+        })
+        .map_err(|error| {
+            diagnostics::record(format_args!(
+                "deno.unavailable mode={mode} outcome={:?}",
+                error.kind()
+            ));
+            YOUTUBE_UNAVAILABLE
+        })?;
+    Ok((helper, deno))
+}
+
+fn ensure_format_check(args: &mut Vec<String>) {
+    // Protocol 1 helpers shipped before this change only check video. Do not
+    // require a module reinstall to verify audio formats before handing them to FFmpeg.
+    if !args.iter().any(|arg| arg == "--check-formats") {
+        args.insert(0, "--check-formats".into());
+    }
 }
 
 pub(super) async fn resolve_collection(
@@ -168,15 +210,13 @@ pub(super) async fn resolve_collection(
     if !is_collection_url(requested) {
         return Err("The playlist or album URL is invalid.".into());
     }
-    let helper = Helper::connect().await.map_err(|_| YOUTUBE_UNAVAILABLE)?;
-    let deno = executable("deno").map_err(|_| YOUTUBE_UNAVAILABLE)?;
-    let deno = deno.to_str().ok_or(YOUTUBE_UNAVAILABLE)?;
+    let (helper, deno) = youtube_tools("collection").await?;
     let playlist_end = (MAX_QUEUE_ITEMS + 1).to_string();
     let args = helper
-        .plan(&["plan-collection", &playlist_end, deno, requested])
+        .plan(&["plan-collection", &playlist_end, &deno, requested])
         .await
         .map_err(|_| "The playlist resolver is unavailable.")?;
-    let raw = extract_metadata(args, Duration::from_secs(90))
+    let raw = extract_metadata(args, Duration::from_secs(90), "collection")
         .await
         .map_err(|error| match error {
             ExtractError::Timeout => "The playlist resolver timed out.",
@@ -212,20 +252,49 @@ enum ExtractError {
     Failed,
 }
 
-async fn extract_metadata(args: Vec<String>, deadline: Duration) -> Result<Vec<u8>, ExtractError> {
-    let path = executable("yt-dlp").map_err(|_| ExtractError::Unavailable)?;
+async fn extract_metadata(
+    args: Vec<String>,
+    deadline: Duration,
+    mode: &'static str,
+) -> Result<Vec<u8>, ExtractError> {
+    let path = executable("yt-dlp").map_err(|error| {
+        diagnostics::record(format_args!(
+            "yt_dlp.unavailable mode={mode} outcome={:?}",
+            error.kind()
+        ));
+        ExtractError::Unavailable
+    })?;
     let mut command = process(&path);
-    command.args(args);
+    command.args(args).stderr(Stdio::piped());
+    let start = std::time::Instant::now();
     let output = tokio::time::timeout(deadline, capture(command, None, MAX_EXTRACTOR_BYTES))
         .await
-        .map_err(|_| ExtractError::Timeout)?
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::InvalidData => ExtractError::Failed,
-            _ => ExtractError::Unavailable,
+        .map_err(|_| {
+            diagnostics::record(format_args!("yt_dlp.timeout mode={mode}"));
+            ExtractError::Timeout
+        })?
+        .map_err(|error| {
+            diagnostics::record(format_args!(
+                "yt_dlp.io_failed mode={mode} outcome={:?}",
+                error.kind()
+            ));
+            match error.kind() {
+                std::io::ErrorKind::InvalidData => ExtractError::Failed,
+                _ => ExtractError::Unavailable,
+            }
         })?;
+    let elapsed_ms = start.elapsed().as_millis();
     if !output.status.success() {
+        let reason = ToolFailure::classify(&output.stderr);
+        diagnostics::record(format_args!(
+            "yt_dlp.failed mode={mode} elapsed_ms={elapsed_ms} exit={:?} reason={reason:?}",
+            output.status.code()
+        ));
         return Err(ExtractError::Failed);
     }
+    diagnostics::record(format_args!(
+        "yt_dlp.ok mode={mode} elapsed_ms={elapsed_ms}"
+    ));
     Ok(output.stdout)
 }
 
@@ -301,6 +370,24 @@ mod tests {
         assert_eq!(entries[1].title, "Second");
         assert!(entries[1].playback_source.contains("token=private"));
         assert_eq!(entries[1].source_url, "https://www.youtube.com/");
+    }
+
+    #[test]
+    fn older_helpers_get_format_validation_without_duplicating_it() {
+        let mut args = vec![
+            "--dump-single-json".to_owned(),
+            "https://youtu.be/example".into(),
+        ];
+        ensure_format_check(&mut args);
+        ensure_format_check(&mut args);
+        assert_eq!(
+            args,
+            [
+                "--check-formats",
+                "--dump-single-json",
+                "https://youtu.be/example"
+            ]
+        );
     }
 
     #[test]

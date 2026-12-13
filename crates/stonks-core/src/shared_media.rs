@@ -14,6 +14,7 @@ pub struct Status {
     pub youtube: bool,
 }
 
+pub mod diagnostics;
 pub use managed::{downloads_configured, executable, status};
 
 static CHANGES: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =

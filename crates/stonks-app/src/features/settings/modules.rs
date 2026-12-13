@@ -8,6 +8,8 @@ use stonks_ui::{
     Theme,
 };
 
+mod playback_log;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     Install,
@@ -119,6 +121,7 @@ pub(super) fn render(cx: &App) -> Div {
 impl Render for Modules {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
+        let developer_mode = playback_log::enabled(cx);
         let mut section = settings_section(&theme, &t("settings.modules.title"));
         let specs = [
             (
@@ -194,7 +197,11 @@ impl Render for Modules {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply(module, Operation::Uninstall, cx)
                                 }))
-                        })),
+                        }))
+                        .children(
+                            (developer_mode && module == Module::Youtube)
+                                .then_some(playback_log::Trigger),
+                        ),
                 ));
             if let Some((_, error)) = self
                 .failure
