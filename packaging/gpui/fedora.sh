@@ -75,9 +75,10 @@ case ${1:?Pass build or smoke} in
     drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
     [[ ${#drivers[@]} == 1 ]]
     # A 128-bit vector width alone still allows AVX2 gathers in Lavapipe's LLVM JIT.
-    # Cap the JIT at SSE2 and retain nopt; the optimized path can crash even with the cap.
+    # Keep Mesa's default JIT optimization: Fedora 44's LLVM crashes
+    # compiling the GPUI shaders with GALLIVM_PERF=nopt.
     VK_DRIVER_FILES=${drivers[0]} GALLIUM_OVERRIDE_CPU_CAPS=sse2 \
-      LP_NATIVE_VECTOR_WIDTH=128 GALLIVM_PERF=nopt \
+      LP_NATIVE_VECTOR_WIDTH=128 \
       dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24' \
         bash "$repo/packaging/gpui/smoke-linux.sh" /usr/bin/stonks-app --require-stable-window
     dnf -y remove stonks-gpui
