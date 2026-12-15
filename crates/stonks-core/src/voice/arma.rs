@@ -172,6 +172,36 @@ impl Config {
     }
 }
 
+/// Exchange a short-lived server-issued pairing code for this Stonks account's
+/// long-lived bridge token. The code itself is consumed by the bridge.
+pub async fn claim_token(bridge_url: &str, code: &str, identity: &str) -> Result<String, String> {
+    use reqwest::redirect::Policy;
+
+    if identity.is_empty() || identity.len() > 100
+        || !identity.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || code.len() != 43
+        || !code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    { return Err("Invalid Arma pairing link".into()); }
+    let mut endpoint = Url::parse(bridge_url).map_err(|_| "Invalid bridge URL")?;
+    let local = matches!(endpoint.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+    if (endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && local))
+        || !endpoint.username().is_empty() || endpoint.password().is_some()
+        || endpoint.query().is_some() || endpoint.fragment().is_some()
+    { return Err("Invalid bridge URL".into()); }
+    endpoint.path_segments_mut().map_err(|_| "Invalid bridge URL")?
+        .pop_if_empty().extend(["v1", "claim"]);
+    let client = Client::builder().timeout(Duration::from_secs(4)).redirect(Policy::none())
+        .build().map_err(|_| "Could not create pairing request")?;
+    let response = client.post(endpoint).json(&serde_json::json!({"identity": identity, "code": code}))
+        .send().await.map_err(|_| "Could not reach the Arma bridge")?;
+    if !response.status().is_success() { return Err("Pairing link expired or was already used".into()); }
+    let body: serde_json::Value = response.json().await.map_err(|_| "Invalid bridge response")?;
+    let token = body.get("token").and_then(serde_json::Value::as_str)
+        .filter(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .ok_or("Invalid bridge token")?;
+    Ok(token.to_owned())
+}
+
 #[derive(Deserialize)]
 struct Frame {
     mission: Option<String>,

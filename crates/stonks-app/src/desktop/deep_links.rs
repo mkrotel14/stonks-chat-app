@@ -16,12 +16,14 @@ pub(crate) enum DeepLink {
         channel_id: String,
         message_id: Option<String>,
     },
+    ArmaClaim { bridge_url: String, code: String },
 }
 
 impl DeepLink {
     /// Reconstruct only the validated route, never a deployment URL or invite request.
     pub(crate) fn navigation_path(&self) -> Option<String> {
         match self {
+            Self::ArmaClaim { .. } => None,
             Self::Invite { .. } => None,
             Self::Server { server_id } => Some(format!("/server/{server_id}")),
             Self::Channel {
@@ -58,8 +60,8 @@ pub(super) fn validate(value: &str) -> Option<DeepLink> {
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port().is_some()
-        || url.query().is_some()
         || url.fragment().is_some()
+        || (url.query().is_some() && url.host_str() != Some("arma"))
     {
         return None;
     }
@@ -70,6 +72,30 @@ pub(super) fn validate(value: &str) -> Option<DeepLink> {
         segments.pop();
     }
     match (route, segments.as_slice()) {
+        ("arma", ["claim"]) => {
+            let mut bridge_url = None;
+            let mut code = None;
+            for (key, value) in url.query_pairs() {
+                match (key.as_ref(), value.as_ref()) {
+                    ("bridge", value) if bridge_url.is_none() => bridge_url = Some(value.to_owned()),
+                    ("code", value) if code.is_none() => code = Some(value.to_owned()),
+                    _ => return None,
+                }
+            }
+            let bridge_url = bridge_url?;
+            let code = code?;
+            let bridge = Url::parse(&bridge_url).ok()?;
+            let local = matches!(bridge.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+            if (bridge.scheme() != "https" && !(bridge.scheme() == "http" && local))
+                || !bridge.username().is_empty()
+                || bridge.password().is_some()
+                || bridge.query().is_some()
+                || bridge.fragment().is_some()
+                || code.len() != 43
+                || !code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            { return None; }
+            Some(DeepLink::ArmaClaim { bridge_url, code })
+        }
         ("invite", [code]) if valid_invite(code) => Some(DeepLink::Invite {
             code: (*code).into(),
         }),
