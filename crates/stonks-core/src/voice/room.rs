@@ -701,7 +701,7 @@ async fn update_arma_permissions(
         .remote_participants()
         .into_keys()
         .map(|id| {
-            let voice_allowed = route.allows(id.as_str());
+            let voice_allowed = route.allows_transmit(id.as_str());
             let subscriptions = tracks
                 .iter()
                 .filter(|(_, publication)| {
@@ -767,11 +767,10 @@ impl Playback {
     ) -> bool {
         wants_remote_audio(name, source, enabled, selected, self.media_installed)
             && (!self.arma.is_proximity()
-                || match RemoteGain::for_track(name, source, identity) {
-                    RemoteGain::Microphone(_) => self.arma.allows(identity),
-                    RemoteGain::Music => false,
-                    _ => true,
-                })
+                || !matches!(
+                    RemoteGain::for_track(name, source, identity),
+                    RemoteGain::Music
+                ))
     }
 
     async fn reap(&mut self) {

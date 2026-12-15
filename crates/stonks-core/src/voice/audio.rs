@@ -295,7 +295,7 @@ pub(super) async fn play(
                 let proximity = gain_kind.arma_sound(&listening_gains);
                 bytes.clear();
                 for &sample in frame.data.iter() {
-                    let sample = proximity.map_or(sample, |(gain, radio)| arma_mix.sample(sample, gain, radio));
+                    let sample = arma_mix.sample(sample, proximity);
                     bytes.extend_from_slice(&scale_playback(sample, gain, listening).to_le_bytes());
                 }
                 stdin.write_all(&bytes).await.map_err(|_| VoiceError::Playback)?;

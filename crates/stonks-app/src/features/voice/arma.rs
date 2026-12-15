@@ -1,9 +1,9 @@
 use gpui_kit::*;
-use stonks_core::voice::{arma::Status, VoicePhase};
+use stonks_core::voice::{VoicePhase, arma::Status};
 use stonks_ui::{
+    Theme,
     components::{Button, ButtonVariant},
     i18n::{t, t_vars},
-    Theme,
 };
 
 use super::Voice;
@@ -38,7 +38,10 @@ impl Voice {
                 t("voice.arma.disable"),
                 false,
             ),
-            Status::Ready { direct_m, radio_m } | Status::Active { direct_m, radio_m } => {
+            Status::Ready { direct_m, radio_m }
+            | Status::Active {
+                direct_m, radio_m, ..
+            } => {
                 let enable = !matches!(status, Status::Active { .. });
                 let summary = t_vars(
                     "voice.arma.range",
@@ -72,13 +75,32 @@ impl Voice {
                 .bg(theme.surface_raised)
                 .child(
                     div()
-                        .text_size(px(theme.font_size_xs))
+                        .flex()
+                        .items_center()
+                        .gap(px(theme.space2))
                         .child(
                             div()
-                                .font_weight(FontWeight::BOLD)
-                                .child(t("voice.arma.title")),
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.))
+                                .rounded(px(theme.radius_sm))
+                                .bg(theme.canvas)
+                                .text_size(px(theme.font_size_xs))
+                                .font_weight(FontWeight::BLACK)
+                                .text_color(theme.text)
+                                .child("A3"),
                         )
-                        .child(div().text_color(theme.text_muted).child(summary)),
+                        .child(
+                            div()
+                                .text_size(px(theme.font_size_xs))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(t("voice.arma.title")),
+                                )
+                                .child(div().text_color(theme.text_muted).child(summary)),
+                        ),
                 )
                 .child(
                     Button::new("voice-arma-toggle", theme)

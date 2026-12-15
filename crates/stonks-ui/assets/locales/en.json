@@ -178,6 +178,8 @@
   "voice.addSoundsHint": "Add sounds from Settings → Soundboard.",
   "voice.playSound": "Play {name}",
   "voice.arma.title": "Arma Proximity",
+  "voice.arma.outOfRange": "Arma radio out of range",
+  "voice.arma.active": "Arma proximity enabled",
   "voice.arma.waiting": "Waiting for Arma server",
   "voice.arma.starting": "Enabling proximity…",
   "voice.arma.waitingForCharacter": "Waiting for your character",

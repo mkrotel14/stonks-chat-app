@@ -1,5 +1,5 @@
 //! Arma presence and routing for a single voice call.
-use std::{collections::BTreeMap, io::Write, path::Path, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path, time::Duration};
 
 use reqwest::{redirect::Policy, Client, Url};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ pub enum Status {
     Active {
         direct_m: u16,
         radio_m: u16,
+        proximity_players: BTreeSet<String>,
+        out_of_range: BTreeSet<String>,
     },
     Lost,
 }
@@ -28,7 +30,8 @@ pub enum Status {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub(super) struct Peer {
     pub gain: u8,
-    pub radio: bool,
+    #[serde(default)]
+    pub radio_filter: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,6 +41,7 @@ pub(super) enum Route {
     Blocked,
     Active {
         peers: BTreeMap<String, Peer>,
+        tx_peers: BTreeMap<String, Peer>,
         radio_effect: bool,
     },
 }
@@ -51,28 +55,31 @@ impl Route {
         match self {
             Self::Normal => false,
             Self::Blocked => true,
-            Self::Active { peers, .. } => peers.is_empty(),
+            Self::Active { .. } => false,
         }
     }
 
-    pub fn allows(&self, identity: &str) -> bool {
+    pub fn allows_transmit(&self, identity: &str) -> bool {
         match self {
             Self::Normal => true,
             Self::Blocked => false,
-            Self::Active { peers, .. } => peers.contains_key(identity),
+            Self::Active { tx_peers, .. } => tx_peers.get(identity).is_some_and(|peer| peer.gain > 0),
         }
     }
 
-    pub fn sound(&self, identity: &str) -> (u8, bool) {
+    pub fn sound(&self, identity: &str) -> (u8, u8) {
         match self {
-            Self::Normal => (100, false),
-            Self::Blocked => (0, false),
+            Self::Normal => (100, 0),
+            Self::Blocked => (0, 0),
             Self::Active {
                 peers,
                 radio_effect,
+                ..
             } => peers
                 .get(identity)
-                .map_or((0, false), |peer| (peer.gain, peer.radio && *radio_effect)),
+                .map_or((0, 0), |peer| {
+                    (peer.gain, if *radio_effect { peer.radio_filter.unwrap_or(0) } else { 0 })
+                }),
         }
     }
 }
@@ -222,6 +229,10 @@ struct Frame {
     direct_m: u16,
     radio_m: u16,
     peers: BTreeMap<String, Peer>,
+    #[serde(default)]
+    tx_peers: Option<BTreeMap<String, Peer>>,
+    #[serde(default)]
+    out_of_range: Vec<String>,
 }
 
 pub struct Controls {
@@ -328,7 +339,9 @@ impl Integration {
                 let frame: Frame = serde_json::from_slice(&body).ok()?;
                 (frame.direct_m > 0
                     && frame.radio_m > frame.direct_m
-                    && frame.peers.values().all(|peer| peer.gain <= 100))
+                    && frame.peers.values().all(|peer| {
+                        peer.gain <= 100 && peer.radio_filter.is_none_or(|filter| filter <= 100)
+                    }))
                 .then_some(frame)
             };
             let frame = tokio::select! {
@@ -354,13 +367,27 @@ impl Integration {
                     if armed.is_some() && !frame.ready {
                         (Status::Paused, Route::Blocked)
                     } else if armed.is_some() {
+                        let tx_peers = frame
+                            .tx_peers
+                            .clone()
+                            .unwrap_or_else(|| frame.peers.clone());
                         (
                             Status::Active {
                                 direct_m: frame.direct_m,
                                 radio_m: frame.radio_m,
+                                proximity_players: frame
+                                    .peers
+                                    .keys()
+                                    .chain(frame.tx_peers.iter().flat_map(|peers| peers.keys()))
+                                    .chain(frame.out_of_range.iter())
+                                    .cloned()
+                                    .chain(std::iter::once(identity.clone()))
+                                    .collect(),
+                                out_of_range: frame.out_of_range.iter().cloned().collect(),
                             },
                             Route::Active {
                                 peers: frame.peers,
+                                tx_peers,
                                 radio_effect: self.config.radio_effect,
                             },
                         )
@@ -457,22 +484,28 @@ fn is_game_executable(value: &[u8]) -> bool {
 /// to avoid clicks as players move around the range boundary.
 #[derive(Default)]
 pub(super) struct Mix {
-    low: f32,
-    high: f32,
     wet: f32,
     gain: Option<f32>,
+    noise_state: u32,
 }
 
 impl Mix {
-    pub fn sample(&mut self, sample: i16, gain: u8, radio: bool) -> i16 {
+    pub fn sample(&mut self, sample: i16, proximity: Option<(u8, u8)>) -> i16 {
         let input = f32::from(sample);
-        self.low += 0.028 * (input - self.low);
-        self.high += 0.37 * (input - self.high);
-        self.wet += 0.003 * (f32::from(u8::from(radio)) * 0.28 - self.wet);
-        let target = f32::from(gain) / 100.0;
+        let (target_gain, radio_filter) = proximity.unwrap_or((100, 0));
+        let filter = f32::from(radio_filter.min(100)) / 100.0;
+        self.wet += 0.003 * (filter - self.wet);
+        if self.noise_state == 0 {
+            self.noise_state = 0xA341_316C;
+        }
+        self.noise_state ^= self.noise_state << 13;
+        self.noise_state ^= self.noise_state >> 17;
+        self.noise_state ^= self.noise_state << 5;
+        let noise = f32::from(self.noise_state as u16 as i16);
+        let target = f32::from(target_gain) / 100.0;
         let gain = self.gain.get_or_insert(target);
         *gain += 0.003 * (target - *gain);
-        ((input + self.wet * (self.high - self.low - input)) * *gain) as i16
+        ((input * (1.0 - self.wet) + noise * self.wet) * *gain) as i16
     }
 }
 
@@ -509,25 +542,26 @@ mod tests {
                     "near".into(),
                     Peer {
                         gain: 35,
-                        radio: false,
+                        radio_filter: Some(0),
                     },
                 ),
                 (
                     "radio".into(),
                     Peer {
                         gain: 80,
-                        radio: true,
+                        radio_filter: Some(20),
                     },
                 ),
             ]),
+            tx_peers: BTreeMap::new(),
             radio_effect: true,
         };
-        assert_eq!(route.sound("near"), (35, false));
-        assert_eq!(route.sound("radio"), (80, true));
-        assert_eq!(route.sound("outside"), (0, false));
-        assert!(!route.allows("outside"));
-        assert!(!Route::Blocked.allows("near"));
-        assert!(Route::Normal.allows("near"));
+        assert_eq!(route.sound("near"), (35, 0));
+        assert_eq!(route.sound("radio"), (80, 20));
+        assert_eq!(route.sound("outside"), (0, 0));
+        assert!(!route.allows_transmit("outside"));
+        assert!(!Route::Blocked.allows_transmit("near"));
+        assert!(Route::Normal.allows_transmit("near"));
     }
 
     #[test]

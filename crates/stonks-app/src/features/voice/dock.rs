@@ -157,11 +157,21 @@ impl Voice {
                 .iter()
                 .find(|channel| channel.id == call.id)?;
             (phase == VoicePhase::Connected).then(|| {
-                (
-                    call.id.clone(),
-                    roster::participants(channel, snapshot, autumn, state),
-                    images,
-                )
+                let mut participants = roster::participants(channel, snapshot, autumn, state);
+                if let Some(arma_core::Status::Active {
+                    proximity_players,
+                    out_of_range,
+                    ..
+                }) =
+                    call.arma.as_ref().map(|arma| arma.status.borrow().clone())
+                {
+                    roster::apply_arma_status(
+                        &mut participants,
+                        &proximity_players,
+                        &out_of_range,
+                    );
+                }
+                (call.id.clone(), participants, images)
             })
         });
         if let Some((_, _, images)) = focused {

@@ -342,7 +342,7 @@ pub(super) async fn play(
                     let listening = gain_kind.percent(&listening_gains);
                     let proximity = gain_kind.arma_sound(&listening_gains);
                     let _ = tx.try_send(frame.data.iter().map(|&sample| {
-                        let sample = proximity.map_or(sample, |(gain, radio)| arma_mix.sample(sample, gain, radio));
+                        let sample = arma_mix.sample(sample, proximity);
                         scaled(sample, gain, listening)
                     }).collect());
                 }

@@ -157,7 +157,7 @@ impl RemoteGain {
             Self::Unchanged => 100,
         }
     }
-    pub(super) fn arma_sound(&self, gains: &VoiceListeningGains) -> Option<(u8, bool)> {
+    pub(super) fn arma_sound(&self, gains: &VoiceListeningGains) -> Option<(u8, u8)> {
         let Self::Microphone(identity) = self else {
             return None;
         };

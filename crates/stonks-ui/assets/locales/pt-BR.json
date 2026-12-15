@@ -178,6 +178,8 @@
   "voice.addSoundsHint": "Adicione sons em Configurações → Mesa de som.",
   "voice.playSound": "Reproduzir {name}",
   "voice.arma.title": "Proximidade no Arma",
+  "voice.arma.outOfRange": "Rádio do Arma fora de alcance",
+  "voice.arma.active": "Proximidade do Arma ativada",
   "voice.arma.waiting": "Aguardando o servidor do Arma",
   "voice.arma.starting": "Ativando a proximidade…",
   "voice.arma.waitingForCharacter": "Aguardando seu personagem",
