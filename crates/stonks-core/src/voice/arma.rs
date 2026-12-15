@@ -177,10 +177,23 @@ impl Config {
 pub async fn claim_token(bridge_url: &str, code: &str, identity: &str) -> Result<String, String> {
     use reqwest::redirect::Policy;
 
+    let normalized_code = if code.len() == 43
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        code.to_owned()
+    } else {
+        let short: String = code
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace() && *ch != '-')
+            .map(|ch| ch.to_ascii_uppercase())
+            .collect();
+        if short.len() != 16 || !short.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid Arma pairing code".into());
+        }
+        short
+    };
     if identity.is_empty() || identity.len() > 100
         || !identity.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || code.len() != 43
-        || !code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     { return Err("Invalid Arma pairing link".into()); }
     let mut endpoint = Url::parse(bridge_url).map_err(|_| "Invalid bridge URL")?;
     let local = matches!(endpoint.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
@@ -192,7 +205,7 @@ pub async fn claim_token(bridge_url: &str, code: &str, identity: &str) -> Result
         .pop_if_empty().extend(["v1", "claim"]);
     let client = Client::builder().timeout(Duration::from_secs(4)).redirect(Policy::none())
         .build().map_err(|_| "Could not create pairing request")?;
-    let response = client.post(endpoint).json(&serde_json::json!({"identity": identity, "code": code}))
+    let response = client.post(endpoint).json(&serde_json::json!({"identity": identity, "code": normalized_code}))
         .send().await.map_err(|_| "Could not reach the Arma bridge")?;
     if !response.status().is_success() { return Err("Pairing link expired or was already used".into()); }
     let body: serde_json::Value = response.json().await.map_err(|_| "Invalid bridge response")?;
