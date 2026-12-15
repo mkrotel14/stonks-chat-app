@@ -220,6 +220,9 @@ impl Voice {
         operation: Operation,
         cx: &mut Context<Self>,
     ) -> Result<ResultReceiver, String> {
+        if self.arma_suppresses_music() {
+            return Err(t("voice.arma.musicUnavailable"));
+        }
         if !modules::playback_available(cx) {
             return Err(t("messages.sharedMediaRequiresModule"));
         }
@@ -277,7 +280,7 @@ impl Voice {
         cx: &mut Context<Self>,
     ) -> Option<Entity<MusicCard>> {
         const EDGE: u32 = 128;
-        if !modules::playback_available(cx) {
+        if self.arma_suppresses_music() || !modules::playback_available(cx) {
             if let Some(call) = &mut self.call {
                 call.music.close_detached(cx);
                 call.music.card = None;

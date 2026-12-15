@@ -1,4 +1,5 @@
 //! One audio call per authenticated shell, independent of text navigation.
+mod arma;
 mod away_note;
 mod camera;
 mod cues;
@@ -19,8 +20,9 @@ use stonks_core::{
     connection::ConnectionManager,
     http::HttpPolicy,
     voice::{
-        screen::ScreenShareState, JoinSoundOptions, VoiceError, VoiceJoinRequest,
-        VoiceListeningGains, VoicePhase, VoiceSession, VoiceSnapshot, SOUNDBOARD_CAPACITY,
+        arma as arma_core, screen::ScreenShareState, JoinSoundOptions, VoiceError,
+        VoiceJoinRequest, VoiceListeningGains, VoicePhase, VoiceSession, VoiceSnapshot,
+        SOUNDBOARD_CAPACITY,
     },
 };
 use tokio::sync::{mpsc, oneshot, watch};
@@ -60,6 +62,7 @@ struct Call {
     camera: camera::CameraUi,
     video: mpsc::UnboundedSender<video::View>,
     music: music::session::Music,
+    arma: Option<arma_core::Controls>,
 }
 
 enum Control {
@@ -126,6 +129,16 @@ impl Voice {
         let (view, viewing) = mpsc::unbounded_channel();
         let (screen_state, mut screen_updates) = watch::channel(ScreenShareState::Idle);
         let (camera, camera_worker, mut camera_updates) = camera::channel();
+        let preferences = cx.global::<crate::preferences::NativePreferences>().clone();
+        let (arma_controls, arma_integration) = arma_core::Config::load(&preferences.path)
+            .map(|config| {
+                let (controls, integration) = arma_core::integration(config);
+                (Some(controls), Some(integration))
+            })
+            .unwrap_or_default();
+        let mut arma_updates = arma_controls
+            .as_ref()
+            .map(|controls| controls.status.clone());
         self.error = None;
         self.call = Some(Call {
             id: id.to_owned(),
@@ -143,9 +156,9 @@ impl Voice {
             camera,
             video: view,
             music: music::session::Music::new(music_jobs, media_frames),
+            arma: arma_controls,
         });
         let id = id.to_owned();
-        let preferences = cx.global::<crate::preferences::NativePreferences>().clone();
         let worker = spawn_core(run(
             policy,
             manager,
@@ -165,12 +178,25 @@ impl Voice {
             (music_inbox, music_state, media_preview),
             preferences,
             self.listening.gains.clone(),
+            arma_integration,
         ));
         cx.spawn(async move |this, cx| {
             loop {
                 tokio::select! {
                     biased;
                     changed = snapshots.changed() => if changed.is_err() { break },
+                    changed = async {
+                        match &mut arma_updates {
+                            Some(updates) => updates.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if changed.is_err() {
+                            arma_updates = None;
+                        }
+                        if this.update(cx, |_, cx| cx.notify()).is_err() { return; }
+                        continue;
+                    }
                     Ok(()) = music_updates.changed() => {
                         let playback = music_updates.borrow_and_update().clone();
                         if this.update(cx, |this, cx| {
@@ -376,6 +402,7 @@ async fn run(
     ),
     preferences: crate::preferences::NativePreferences,
     listening_gains: VoiceListeningGains,
+    arma: Option<arma_core::Integration>,
 ) -> Result<(), VoiceError> {
     require_live(&manager, &id, false)?;
     let can_speak = manager.require_channel_permission(&id, SPEAK).is_ok();
@@ -395,8 +422,7 @@ async fn run(
             // This controller only initiates fresh joins, not Tauri-style rejoins.
             suppress_join_sound: false,
         });
-        let join =
-            VoiceSession::join_with_listening_gains(policy, request, join_sound, listening_gains);
+        let join = VoiceSession::join_with_arma(policy, request, join_sound, listening_gains, arma);
         tokio::pin!(join);
         loop {
             tokio::select! {

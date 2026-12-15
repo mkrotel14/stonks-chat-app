@@ -8,6 +8,8 @@ use std::{
 
 use livekit::prelude::TrackSource;
 
+use super::arma;
+
 pub(super) const SOUNDBOARD_TRACK: &str = "soundboard";
 
 /// Local-only listening preferences. Clones share live settings; use one handle
@@ -26,6 +28,8 @@ struct Gains {
     screens: HashMap<String, u8>,
     microphones: HashMap<String, u8>,
     soundboard: u8,
+    music: u8,
+    arma: arma::Route,
 }
 
 impl Default for Gains {
@@ -34,17 +38,39 @@ impl Default for Gains {
             screens: HashMap::new(),
             microphones: HashMap::new(),
             soundboard: 100,
+            music: 100,
+            arma: arma::Route::Normal,
         }
     }
 }
 
 impl VoiceListeningGains {
     pub fn set_music_listening_gain(&self, percent: u8) {
-        self.1.store(percent.min(100), Ordering::Relaxed);
+        let mut gains = self.0.write().unwrap_or_else(|error| error.into_inner());
+        gains.music = percent.min(100);
+        self.update_music(&gains);
     }
 
     pub fn music_listening_gain(&self) -> u8 {
-        self.1.load(Ordering::Relaxed)
+        self.0
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .music
+    }
+
+    pub(super) fn set_arma(&self, route: arma::Route) {
+        let mut gains = self.0.write().unwrap_or_else(|error| error.into_inner());
+        gains.arma = route;
+        self.update_music(&gains);
+    }
+
+    fn update_music(&self, gains: &Gains) {
+        let music = if gains.arma.is_proximity() {
+            0
+        } else {
+            gains.music
+        };
+        self.1.store(music, Ordering::Relaxed);
     }
 
     pub(super) fn music_gain_handle(&self) -> Arc<AtomicU8> {
@@ -127,9 +153,19 @@ impl RemoteGain {
             Self::Microphone(identity) => gains.participant_microphone_gain(identity),
             Self::Screen(identity) => gains.screen_listening_gain(identity),
             Self::Soundboard => gains.soundboard_listening_gain(),
-            Self::Music => gains.music_listening_gain(),
+            Self::Music => gains.1.load(Ordering::Relaxed),
             Self::Unchanged => 100,
         }
+    }
+    pub(super) fn arma_sound(&self, gains: &VoiceListeningGains) -> Option<(u8, bool)> {
+        let Self::Microphone(identity) = self else {
+            return None;
+        };
+        let gains = gains.0.read().unwrap_or_else(|error| error.into_inner());
+        gains
+            .arma
+            .is_proximity()
+            .then(|| gains.arma.sound(identity))
     }
 }
 

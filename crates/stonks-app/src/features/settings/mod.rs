@@ -443,8 +443,15 @@ impl Settings {
             }
         };
         if let Some(page) = preference {
+            let user_id = self
+                .session
+                .read(cx)
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.current_user.id.clone());
             return (
-                preference_pages::render(page, &self.preferences, window, cx).into_any_element(),
+                preference_pages::render(page, &self.preferences, user_id, window, cx)
+                    .into_any_element(),
                 None,
             );
         }

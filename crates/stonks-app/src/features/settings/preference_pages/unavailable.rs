@@ -69,7 +69,13 @@ fn desktop_toggle(
     )
 }
 
-pub(super) fn desktop(theme: &Theme, window: &Window, cx: &Context<super::State>) -> Div {
+pub(super) fn desktop(
+    theme: &Theme,
+    user_id: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<super::State>,
+) -> Div {
+    let modules = super::super::modules::render(user_id, window, cx);
     let label = t("settings.desktop.startComputer");
     let description = t("settings.desktop.startComputerDescription");
     let state = cx.entity().downgrade();
@@ -151,7 +157,7 @@ pub(super) fn desktop(theme: &Theme, window: &Window, cx: &Context<super::State>
         rows(theme, "desktop", &["startMinimized"])
     };
     div()
-        .child(super::super::modules::render(cx))
+        .child(modules)
         .child(
             settings_section(theme, &t("settings.desktop.behaviour")).child(
                 div()

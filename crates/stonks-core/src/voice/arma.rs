@@ -1,0 +1,500 @@
+//! Arma presence and routing for a single voice call.
+use std::{collections::BTreeMap, io::Write, path::Path, time::Duration};
+
+use reqwest::{redirect::Policy, Client, Url};
+use serde::{Deserialize, Serialize};
+use tokio::{sync::watch, time};
+
+const POLL: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    Hidden,
+    Waiting,
+    Starting,
+    Paused,
+    Ready {
+        direct_m: u16,
+        radio_m: u16,
+    },
+    Active {
+        direct_m: u16,
+        radio_m: u16,
+    },
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub(super) struct Peer {
+    pub gain: u8,
+    pub radio: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Route {
+    #[default]
+    Normal,
+    Blocked,
+    Active {
+        peers: BTreeMap<String, Peer>,
+        radio_effect: bool,
+    },
+}
+
+impl Route {
+    pub fn is_proximity(&self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    pub fn blocks_microphone(&self) -> bool {
+        match self {
+            Self::Normal => false,
+            Self::Blocked => true,
+            Self::Active { peers, .. } => peers.is_empty(),
+        }
+    }
+
+    pub fn allows(&self, identity: &str) -> bool {
+        match self {
+            Self::Normal => true,
+            Self::Blocked => false,
+            Self::Active { peers, .. } => peers.contains_key(identity),
+        }
+    }
+
+    pub fn sound(&self, identity: &str) -> (u8, bool) {
+        match self {
+            Self::Normal => (100, false),
+            Self::Blocked => (0, false),
+            Self::Active {
+                peers,
+                radio_effect,
+            } => peers
+                .get(identity)
+                .map_or((0, false), |peer| (peer.gain, peer.radio && *radio_effect)),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Config {
+    url: String,
+    token: String,
+    #[serde(default = "default_radio_effect")]
+    radio_effect: bool,
+}
+
+fn default_radio_effect() -> bool {
+    true
+}
+
+impl Config {
+    /// The bridge has its own pairing token, separate from Stonks credentials.
+    pub fn load(preferences: &Path) -> Option<Self> {
+        let data = std::fs::read(Self::path(preferences)).ok()?;
+        let config: Self = serde_json::from_slice(&data).ok()?;
+        config.valid().then_some(config)
+    }
+
+    pub fn new(url: &str, token: &str, radio_effect: bool) -> Option<Self> {
+        let config = Self {
+            url: url.trim().to_owned(),
+            token: token.trim().to_owned(),
+            radio_effect,
+        };
+        config.valid().then_some(config)
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn radio_effect(&self) -> bool {
+        self.radio_effect
+    }
+
+    pub fn save(&self, preferences: &Path) -> std::io::Result<()> {
+        let path = Self::path(preferences);
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(file.as_file_mut(), self)?;
+        file.flush()?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    pub fn remove(preferences: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(Self::path(preferences)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        self.endpoint().is_some()
+            && self.token.len() == 64
+            && self
+                .token
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    pub fn path(preferences: &Path) -> std::path::PathBuf {
+        preferences.with_file_name("arma-proximity.json")
+    }
+
+    fn endpoint(&self) -> Option<Url> {
+        let mut url = Url::parse(&self.url).ok()?;
+        let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+        if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        url.path_segments_mut()
+            .ok()?
+            .pop_if_empty()
+            .extend(["v1", "voice"]);
+        Some(url)
+    }
+}
+
+#[derive(Deserialize)]
+struct Frame {
+    mission: Option<String>,
+    ready: bool,
+    direct_m: u16,
+    radio_m: u16,
+    peers: BTreeMap<String, Peer>,
+}
+
+pub struct Controls {
+    pub intent: watch::Sender<bool>,
+    pub status: watch::Receiver<Status>,
+}
+
+pub struct Integration {
+    config: Config,
+    intent: watch::Receiver<bool>,
+    status: watch::Sender<Status>,
+}
+
+pub fn integration(config: Config) -> (Controls, Integration) {
+    let (intent, desired) = watch::channel(false);
+    let (status, view) = watch::channel(Status::Hidden);
+    (
+        Controls {
+            intent,
+            status: view,
+        },
+        Integration {
+            config,
+            intent: desired,
+            status,
+        },
+    )
+}
+
+impl Integration {
+    pub(super) async fn run(
+        mut self,
+        identity: String,
+        channel: String,
+        route: watch::Sender<Route>,
+    ) {
+        let Some(endpoint) = self.config.endpoint() else {
+            return;
+        };
+        let Ok(client) = Client::builder()
+            .timeout(Duration::from_millis(700))
+            .redirect(Policy::none())
+            .build()
+        else {
+            return;
+        };
+        let mut tick = time::interval(POLL);
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut armed = None;
+        let mut ready_mission = None;
+        let mut game_just_exited = false;
+        let mut last_probe = None;
+        let mut running = false;
+        loop {
+            tokio::select! {
+                biased;
+                change = self.intent.changed() => {
+                    if change.is_err() { return }
+                    if *self.intent.borrow_and_update() {
+                        armed = ready_mission.clone();
+                        if armed.is_some() {
+                            route.send_replace(Route::Blocked);
+                            self.status.send_replace(Status::Starting);
+                        }
+                    } else {
+                        armed = None;
+                        route.send_replace(Route::Normal);
+                    }
+                }
+                _ = tick.tick() => {}
+            }
+            if last_probe.is_none_or(|last: time::Instant| last.elapsed() >= Duration::from_secs(2))
+            {
+                last_probe = Some(time::Instant::now());
+                if let Ok(detected) = tokio::task::spawn_blocking(game_running).await {
+                    if running && !detected {
+                        game_just_exited = true;
+                        armed = None;
+                        ready_mission = None;
+                        route.send_replace(Route::Normal);
+                    } else if detected {
+                        game_just_exited = false;
+                    }
+                    running = detected;
+                }
+            }
+            let request = client
+                .post(endpoint.clone())
+                .bearer_auth(&self.config.token)
+                .json(&serde_json::json!({
+                    "identity": identity,
+                    "channel": channel,
+                    "armed_mission": armed
+                }));
+            let frame = async {
+                let mut response = request.send().await.ok()?.error_for_status().ok()?;
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.ok()? {
+                    if body.len() + chunk.len() > 128 * 1024 {
+                        return None;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                let frame: Frame = serde_json::from_slice(&body).ok()?;
+                (frame.direct_m > 0
+                    && frame.radio_m > frame.direct_m
+                    && frame.peers.values().all(|peer| peer.gain <= 100))
+                .then_some(frame)
+            };
+            let frame = tokio::select! {
+                biased;
+                change = self.intent.changed() => {
+                    if change.is_err() { return }
+                    self.intent.mark_changed();
+                    continue;
+                }
+                result = frame => result,
+            };
+
+            ready_mission = frame
+                .as_ref()
+                .filter(|frame| frame.ready)
+                .and_then(|frame| frame.mission.clone())
+                .filter(|_| !game_just_exited);
+            let (status, next) = match frame {
+                Some(frame) if !game_just_exited => {
+                    if frame.mission != armed {
+                        armed = None;
+                    }
+                    if armed.is_some() && !frame.ready {
+                        (Status::Paused, Route::Blocked)
+                    } else if armed.is_some() {
+                        (
+                            Status::Active {
+                                direct_m: frame.direct_m,
+                                radio_m: frame.radio_m,
+                            },
+                            Route::Active {
+                                peers: frame.peers,
+                                radio_effect: self.config.radio_effect,
+                            },
+                        )
+                    } else if ready_mission.is_some() {
+                        (
+                            Status::Ready {
+                                direct_m: frame.direct_m,
+                                radio_m: frame.radio_m,
+                            },
+                            Route::Normal,
+                        )
+                    } else if running || frame.mission.is_some() {
+                        (Status::Waiting, Route::Normal)
+                    } else {
+                        (Status::Hidden, Route::Normal)
+                    }
+                }
+                None if armed.is_some() => (Status::Lost, Route::Blocked),
+                _ if running => (Status::Waiting, Route::Normal),
+                _ => (Status::Hidden, Route::Normal),
+            };
+            route.send_if_modified(|current| {
+                if *current == next {
+                    return false;
+                }
+                *current = next;
+                true
+            });
+            self.status.send_if_modified(|current| {
+                if *current == status {
+                    return false;
+                }
+                *current = status;
+                true
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn game_running() -> bool {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    processes.flatten().any(|process| {
+        if !process
+            .file_name()
+            .as_encoded_bytes()
+            .iter()
+            .all(u8::is_ascii_digit)
+        {
+            return false;
+        }
+        std::fs::read(process.path().join("cmdline")).is_ok_and(|command| {
+            command
+                .split(|byte| *byte == 0)
+                .take(2)
+                .any(is_game_executable)
+        })
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn game_running() -> bool {
+    use std::os::windows::process::CommandExt;
+
+    let Some(system) = std::env::var_os("SystemRoot") else {
+        return false;
+    };
+    let tasklist = std::path::PathBuf::from(system)
+        .join("System32")
+        .join("tasklist.exe");
+    std::process::Command::new(tasklist)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .args(["/fo", "csv", "/nh", "/fi", "IMAGENAME eq arma3_x64.exe"])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && output
+                    .stdout
+                    .split(|byte| *byte == b'"')
+                    .any(is_game_executable)
+        })
+}
+
+fn is_game_executable(value: &[u8]) -> bool {
+    value
+        .rsplit(|byte| matches!(byte, b'/' | b'\\'))
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(b"arma3_x64.exe"))
+}
+
+/// A quiet tonal change on radio audio. Crossfade the effect and distance gain
+/// to avoid clicks as players move around the range boundary.
+#[derive(Default)]
+pub(super) struct Mix {
+    low: f32,
+    high: f32,
+    wet: f32,
+    gain: Option<f32>,
+}
+
+impl Mix {
+    pub fn sample(&mut self, sample: i16, gain: u8, radio: bool) -> i16 {
+        let input = f32::from(sample);
+        self.low += 0.028 * (input - self.low);
+        self.high += 0.37 * (input - self.high);
+        self.wet += 0.003 * (f32::from(u8::from(radio)) * 0.28 - self.wet);
+        let target = f32::from(gain) / 100.0;
+        let gain = self.gain.get_or_insert(target);
+        *gain += 0.003 * (target - *gain);
+        ((input + self.wet * (self.high - self.low - input)) * *gain) as i16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_config_uses_scoped_https_and_can_be_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let preferences = directory.path().join("preferences.json");
+        let token = "a".repeat(64);
+        let config = Config::new("https://example.com/arma/", &token, false).unwrap();
+        assert_eq!(
+            config.endpoint().unwrap().as_str(),
+            "https://example.com/arma/v1/voice"
+        );
+        assert!(Config::new("http://example.com", &token, true).is_none());
+        assert!(Config::new("https://name@example.com", &token, true).is_none());
+        assert!(Config::new("https://example.com?token=x", &token, true).is_none());
+        config.save(&preferences).unwrap();
+        let loaded = Config::load(&preferences).unwrap();
+        assert_eq!(loaded.token(), token);
+        assert!(!loaded.radio_effect());
+        Config::remove(&preferences).unwrap();
+        assert!(Config::load(&preferences).is_none());
+    }
+
+    #[test]
+    fn proximity_never_grants_unlisted_peers_or_filters_direct_speech() {
+        let route = Route::Active {
+            peers: BTreeMap::from([
+                (
+                    "near".into(),
+                    Peer {
+                        gain: 35,
+                        radio: false,
+                    },
+                ),
+                (
+                    "radio".into(),
+                    Peer {
+                        gain: 80,
+                        radio: true,
+                    },
+                ),
+            ]),
+            radio_effect: true,
+        };
+        assert_eq!(route.sound("near"), (35, false));
+        assert_eq!(route.sound("radio"), (80, true));
+        assert_eq!(route.sound("outside"), (0, false));
+        assert!(!route.allows("outside"));
+        assert!(!Route::Blocked.allows("near"));
+        assert!(Route::Normal.allows("near"));
+    }
+
+    #[test]
+    fn game_detection_matches_the_game_binary_only() {
+        assert!(is_game_executable(
+            br"Z:\SteamLibrary\common\Arma 3\Arma3_x64.exe"
+        ));
+        assert!(is_game_executable(b"/steam/common/Arma 3/arma3_x64.exe"));
+        assert!(!is_game_executable(b"arma3launcher.exe"));
+        assert!(!is_game_executable(b"arma3server_x64.exe"));
+        assert!(!is_game_executable(b"backup-arma3_x64.exe"));
+    }
+}

@@ -8,6 +8,8 @@ use stonks_ui::{
     Theme,
 };
 
+#[path = "modules/arma.rs"]
+mod arma;
 mod playback_log;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub(in crate::features) struct Modules {
     downloads: bool,
     pending: Option<(Module, Operation)>,
     failure: Option<(Module, String)>,
+    arma: Option<Entity<arma::Setup>>,
 }
 
 struct SharedModules(Entity<Modules>);
@@ -41,6 +44,7 @@ impl Modules {
             downloads: shared_media::downloads_configured(),
             pending: None,
             failure: None,
+            arma: None,
         });
         cx.set_global(SharedModules(modules.clone()));
         modules
@@ -114,8 +118,23 @@ pub(in crate::features) fn playback_available(cx: &App) -> bool {
     )
 }
 
-pub(super) fn render(cx: &App) -> Div {
-    div().children(Modules::shared(cx))
+pub(super) fn render(user_id: Option<String>, window: &mut Window, cx: &mut App) -> Div {
+    let Some(modules) = Modules::shared(cx) else {
+        return div();
+    };
+    let setup = modules.update(cx, |modules, cx| {
+        modules
+            .arma
+            .get_or_insert_with(|| cx.new(|cx| arma::Setup::new(window, cx)))
+            .clone()
+    });
+    setup.update(cx, |setup, cx| {
+        if setup.user_id != user_id {
+            setup.user_id = user_id;
+            cx.notify();
+        }
+    });
+    div().child(modules).child(setup)
 }
 
 impl Render for Modules {
@@ -244,6 +263,7 @@ mod tests {
             downloads: false,
             pending: None,
             failure: None,
+            arma: None,
         };
         assert!(!modules.allows(Playback, Install));
         assert!(!modules.allows(Playback, Uninstall));

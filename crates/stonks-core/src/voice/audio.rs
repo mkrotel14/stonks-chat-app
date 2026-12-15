@@ -285,14 +285,17 @@ pub(super) async fn play(
     let mut stdin = child.stdin.take().ok_or(VoiceError::Playback)?;
     let mut stream = NativeAudioStream::new(track.rtc_track(), 48_000, channels);
     let mut bytes = Vec::new();
+    let mut arma_mix = super::arma::Mix::default();
     loop {
         tokio::select! {
             _ = child.wait() => return Err(VoiceError::Playback),
             frame = stream.next() => {
                 let Some(frame) = frame else { return Ok(()); };
                 let listening = gain_kind.percent(&listening_gains);
+                let proximity = gain_kind.arma_sound(&listening_gains);
                 bytes.clear();
                 for &sample in frame.data.iter() {
+                    let sample = proximity.map_or(sample, |(gain, radio)| arma_mix.sample(sample, gain, radio));
                     bytes.extend_from_slice(&scale_playback(sample, gain, listening).to_le_bytes());
                 }
                 stdin.write_all(&bytes).await.map_err(|_| VoiceError::Playback)?;

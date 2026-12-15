@@ -332,6 +332,7 @@ pub(super) async fn play(
     let tx = output.stream(channels);
     let mut stream = NativeAudioStream::new(track.rtc_track(), RATE as i32, i32::from(channels));
     let mut health = tokio::time::interval(Duration::from_millis(250));
+    let mut arma_mix = super::arma::Mix::default();
     loop {
         tokio::select! {
             _ = health.tick() => if output.failed.load(Ordering::Relaxed) { return Err(VoiceError::Playback); },
@@ -339,7 +340,11 @@ pub(super) async fn play(
                 let Some(frame) = frame else { return Ok(()); };
                 if !frame.data.is_empty() {
                     let listening = gain_kind.percent(&listening_gains);
-                    let _ = tx.try_send(frame.data.iter().map(|&s| scaled(s, gain, listening)).collect());
+                    let proximity = gain_kind.arma_sound(&listening_gains);
+                    let _ = tx.try_send(frame.data.iter().map(|&sample| {
+                        let sample = proximity.map_or(sample, |(gain, radio)| arma_mix.sample(sample, gain, radio));
+                        scaled(sample, gain, listening)
+                    }).collect());
                 }
             }
         }

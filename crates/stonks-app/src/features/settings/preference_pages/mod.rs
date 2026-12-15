@@ -89,7 +89,13 @@ fn sync_accent(picker: &Entity<UiColorPickerState>, window: &mut Window, cx: &mu
 
 /// Render into the host's settings content pane (no tab header or scroll container).
 /// Call from the host's render method with `&mut App` (a `Context` coerces to it).
-pub fn render(page: Page, state: &Entity<State>, window: &mut Window, cx: &mut App) -> Div {
+pub fn render(
+    page: Page,
+    state: &Entity<State>,
+    user_id: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
     state.update(cx, |state, cx| {
         let theme = Theme::current(cx);
         let prefs = cx.global::<NativePreferences>().clone();
@@ -99,7 +105,7 @@ pub fn render(page: Page, state: &Entity<State>, window: &mut Window, cx: &mut A
             Page::Language => language(state, &theme, &prefs.saved, disabled, cx),
             Page::Notifications => notifications(state, &theme, &prefs.saved, disabled, cx),
             Page::Voice => voice::render(state, &theme, &prefs.saved, disabled, window, cx),
-            Page::Desktop => unavailable::desktop(&theme, window, cx),
+            Page::Desktop => unavailable::desktop(&theme, user_id, window, cx),
             Page::Keybinds => unavailable::keybinds(&theme),
         };
         let mut content = div().flex().flex_col().min_w_0();
