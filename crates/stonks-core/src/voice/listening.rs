@@ -174,6 +174,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arma_bypass_restores_live_receive_without_replacing_the_gain_handle() {
+        let gains = VoiceListeningGains::default();
+        let worker = gains.clone();
+        let mic = RemoteGain::for_track("microphone", TrackSource::Microphone, "peer");
+        let music = RemoteGain::for_track("music", TrackSource::Microphone, "peer");
+        gains.set_participant_microphone_gain("peer", 60);
+        gains.set_music_listening_gain(35);
+        gains.set_arma(arma::Route::Blocked);
+        assert_eq!(mic.arma_sound(&worker), Some((0, 0)));
+        assert_eq!(music.percent(&worker), 0);
+
+        gains.set_arma(arma::Route::Normal);
+        assert_eq!(mic.arma_sound(&worker), None);
+        assert_eq!(mic.percent(&worker), 60);
+        assert_eq!(music.percent(&worker), 35);
+    }
+
+    #[test]
     fn live_gains_are_isolated_by_identity_and_track_kind() {
         let gains = VoiceListeningGains::default();
         let worker = gains.clone();

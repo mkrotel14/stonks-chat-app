@@ -2,6 +2,15 @@
 
 `.github/workflows/gpui.yml` runs for GPUI-related pull requests and main branch pushes, or by manual dispatch. It tests the checked-out revision and uploads run-scoped artifacts only. It does not publish releases or updater assets. Versions come from `crates/stonks-app/Cargo.toml`.
 
+## Publishing a release
+
+1. Dispatch **GPUI native CI** on `main` with `verify_published_modules=true`.
+2. Dispatch **Publish verified GPUI release** with that run ID, its exact commit SHA, the app version, and the release notes. The publisher can start while native CI is still running.
+
+The first verified package set publishes `v<version>` as the latest stable release. Arch (both package identities), AppImage, Fedora, and Windows are promoted separately once their own module, smoke, and upload checks pass. Arch does not wait for AppImage even though they share a runner. Each set gets its own `SHA256SUMS-<artifact>` file as it is attached; the combined `SHA256SUMS` appears once all sets are present. A failed build or verification gate is not promoted and does not take already published downloads offline. If only some sets pass, the publishing run reports which ones are missing. Rerun failed native jobs, then dispatch the publisher again for the same run ID and commit; verified public package files are never replaced.
+
+Until a platform's package is attached, users on that platform cannot update to that version. Older clients that only query `releases/latest` may report that the latest release has no matching package while their build is pending. This flow requires mutable GitHub releases so new assets can be attached after publication.
+
 ## Linux x86_64
 
 CI compiles and tests with Cargo `--locked` inside a digest-pinned Arch container with packages from a dated Arch Linux Archive snapshot. The runtime floor includes GStreamer 1.28 and the snapshot's glibc ABI. On a compatible Arch host with the CI dependencies installed:

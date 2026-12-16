@@ -1,5 +1,11 @@
 //! Arma presence and routing for a single voice call.
-use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    io::Write,
+    path::Path,
+    time::Duration,
+};
 
 use reqwest::{redirect::Policy, Client, Url};
 use serde::{Deserialize, Serialize};
@@ -30,6 +36,7 @@ pub enum Status {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub(super) struct Peer {
     pub gain: u8,
+    // Nonzero only for the bridge's PTT-selected radio path, never for inventory alone.
     #[serde(default)]
     pub radio_filter: Option<u8>,
 }
@@ -263,12 +270,7 @@ pub fn integration(config: Config) -> (Controls, Integration) {
 }
 
 impl Integration {
-    pub(super) async fn run(
-        mut self,
-        identity: String,
-        channel: String,
-        route: watch::Sender<Route>,
-    ) {
+    pub(super) async fn run(self, identity: String, channel: String, route: watch::Sender<Route>) {
         let Some(endpoint) = self.config.endpoint() else {
             return;
         };
@@ -279,10 +281,42 @@ impl Integration {
         else {
             return;
         };
+        let token = self.config.token.clone();
+        self.run_with(
+            &identity,
+            || async { tokio::task::spawn_blocking(game_running).await.ok() },
+            |armed| {
+                let request =
+                    client
+                        .post(endpoint.clone())
+                        .bearer_auth(&token)
+                        .json(&serde_json::json!({
+                            "identity": identity,
+                            "channel": channel,
+                            "armed_mission": armed
+                        }));
+                fetch_frame(request)
+            },
+            route,
+        )
+        .await;
+    }
+
+    async fn run_with<P, F>(
+        mut self,
+        identity: &str,
+        mut probe: impl FnMut() -> P,
+        mut poll: impl FnMut(Option<String>) -> F,
+        route: watch::Sender<Route>,
+    ) where
+        P: Future<Output = Option<bool>>,
+        F: Future<Output = Option<Frame>>,
+    {
         let mut tick = time::interval(POLL);
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut armed = None;
         let mut ready_mission = None;
+        let mut idle_status = Status::Hidden;
         let mut game_just_exited = false;
         let mut last_probe = None;
         let mut running = false;
@@ -300,6 +334,7 @@ impl Integration {
                     } else {
                         armed = None;
                         route.send_replace(Route::Normal);
+                        self.status.send_replace(idle_status.clone());
                     }
                 }
                 _ = tick.tick() => {}
@@ -307,7 +342,10 @@ impl Integration {
             if last_probe.is_none_or(|last: time::Instant| last.elapsed() >= Duration::from_secs(2))
             {
                 last_probe = Some(time::Instant::now());
-                if let Ok(detected) = tokio::task::spawn_blocking(game_running).await {
+                let Some(detected) = until_intent_changes(&mut self.intent, probe()).await else {
+                    continue;
+                };
+                if let Some(detected) = detected {
                     if running && !detected {
                         game_just_exited = true;
                         armed = None;
@@ -319,46 +357,25 @@ impl Integration {
                     running = detected;
                 }
             }
-            let request = client
-                .post(endpoint.clone())
-                .bearer_auth(&self.config.token)
-                .json(&serde_json::json!({
-                    "identity": identity,
-                    "channel": channel,
-                    "armed_mission": armed
-                }));
-            let frame = async {
-                let mut response = request.send().await.ok()?.error_for_status().ok()?;
-                let mut body = Vec::new();
-                while let Some(chunk) = response.chunk().await.ok()? {
-                    if body.len() + chunk.len() > 128 * 1024 {
-                        return None;
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                let frame: Frame = serde_json::from_slice(&body).ok()?;
-                (frame.direct_m > 0
-                    && frame.radio_m > frame.direct_m
-                    && frame.peers.values().all(|peer| {
-                        peer.gain <= 100 && peer.radio_filter.is_none_or(|filter| filter <= 100)
-                    }))
-                .then_some(frame)
-            };
-            let frame = tokio::select! {
-                biased;
-                change = self.intent.changed() => {
-                    if change.is_err() { return }
-                    self.intent.mark_changed();
-                    continue;
-                }
-                result = frame => result,
+            let Some(frame) = until_intent_changes(&mut self.intent, poll(armed.clone())).await
+            else {
+                continue;
             };
 
-            ready_mission = frame
-                .as_ref()
+            let available = frame.as_ref().filter(|_| !game_just_exited);
+            ready_mission = available
                 .filter(|frame| frame.ready)
-                .and_then(|frame| frame.mission.clone())
-                .filter(|_| !game_just_exited);
+                .and_then(|frame| frame.mission.clone());
+            idle_status = match available {
+                Some(frame) if ready_mission.is_some() => Status::Ready {
+                    direct_m: frame.direct_m,
+                    radio_m: frame.radio_m,
+                },
+                frame if running || frame.is_some_and(|frame| frame.mission.is_some()) => {
+                    Status::Waiting
+                }
+                _ => Status::Hidden,
+            };
             let (status, next) = match frame {
                 Some(frame) if !game_just_exited => {
                     if frame.mission != armed {
@@ -381,7 +398,7 @@ impl Integration {
                                     .chain(frame.tx_peers.iter().flat_map(|peers| peers.keys()))
                                     .chain(frame.out_of_range.iter())
                                     .cloned()
-                                    .chain(std::iter::once(identity.clone()))
+                                    .chain(std::iter::once(identity.to_owned()))
                                     .collect(),
                                 out_of_range: frame.out_of_range.iter().cloned().collect(),
                             },
@@ -391,23 +408,12 @@ impl Integration {
                                 radio_effect: self.config.radio_effect,
                             },
                         )
-                    } else if ready_mission.is_some() {
-                        (
-                            Status::Ready {
-                                direct_m: frame.direct_m,
-                                radio_m: frame.radio_m,
-                            },
-                            Route::Normal,
-                        )
-                    } else if running || frame.mission.is_some() {
-                        (Status::Waiting, Route::Normal)
                     } else {
-                        (Status::Hidden, Route::Normal)
+                        (idle_status.clone(), Route::Normal)
                     }
                 }
                 None if armed.is_some() => (Status::Lost, Route::Blocked),
-                _ if running => (Status::Waiting, Route::Normal),
-                _ => (Status::Hidden, Route::Normal),
+                _ => (idle_status.clone(), Route::Normal),
             };
             route.send_if_modified(|current| {
                 if *current == next {
@@ -424,6 +430,42 @@ impl Integration {
                 true
             });
         }
+    }
+}
+
+async fn fetch_frame(request: reqwest::RequestBuilder) -> Option<Frame> {
+    let mut response = request.send().await.ok()?.error_for_status().ok()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > 128 * 1024 {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let frame: Frame = serde_json::from_slice(&body).ok()?;
+    (frame.direct_m > 0
+        && frame.radio_m > frame.direct_m
+        && frame
+            .peers
+            .values()
+            .all(|peer| peer.gain <= 100 && peer.radio_filter.is_none_or(|filter| filter <= 100)))
+    .then_some(frame)
+}
+
+async fn until_intent_changes<T>(
+    intent: &mut watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        change = intent.changed() => {
+            if change.is_ok() {
+                // Leave the change for the main loop to apply before any new poll.
+                intent.mark_changed();
+            }
+            None
+        }
+        result = work => Some(result),
     }
 }
 
@@ -480,32 +522,39 @@ fn is_game_executable(value: &[u8]) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(b"arma3_x64.exe"))
 }
 
-/// A quiet tonal change on radio audio. Crossfade the effect and distance gain
-/// to avoid clicks as players move around the range boundary.
+/// A speech-only radio effect, with independent smoothing for distance gain.
 #[derive(Default)]
 pub(super) struct Mix {
     wet: f32,
     gain: Option<f32>,
-    noise_state: u32,
+    upper_band: f32,
+    lower_band: f32,
 }
 
 impl Mix {
     pub fn sample(&mut self, sample: i16, proximity: Option<(u8, u8)>) -> i16 {
+        let Some((target_gain, radio_filter)) = proximity else {
+            *self = Self::default();
+            return sample;
+        };
         let input = f32::from(sample);
-        let (target_gain, radio_filter) = proximity.unwrap_or((100, 0));
-        let filter = f32::from(radio_filter.min(100)) / 100.0;
-        self.wet += 0.003 * (filter - self.wet);
-        if self.noise_state == 0 {
-            self.noise_state = 0xA341_316C;
-        }
-        self.noise_state ^= self.noise_state << 13;
-        self.noise_state ^= self.noise_state >> 17;
-        self.noise_state ^= self.noise_state << 5;
-        let noise = f32::from(self.noise_state as u16 as i16);
-        let target = f32::from(target_gain) / 100.0;
+        let target = f32::from(target_gain.min(100)) / 100.0;
         let gain = self.gain.get_or_insert(target);
         *gain += 0.003 * (target - *gain);
-        ((input * (1.0 - self.wet) + noise * self.wet) * *gain) as i16
+        if radio_filter == 0 {
+            self.wet = 0.0;
+            self.upper_band = 0.0;
+            self.lower_band = 0.0;
+            return (input * *gain) as i16;
+        }
+
+        // Two one-pole stages at 48 kHz isolate the speech band without adding noise.
+        self.upper_band += 0.34 * (input - self.upper_band);
+        self.lower_band += 0.044 * (self.upper_band - self.lower_band);
+        let radio = 0.5 * (self.upper_band - self.lower_band);
+        let filter = f32::from(radio_filter.min(100)) / 100.0;
+        self.wet += 0.003 * (filter - self.wet);
+        ((input + self.wet * (radio - input)) * *gain) as i16
     }
 }
 
@@ -535,33 +584,173 @@ mod tests {
     }
 
     #[test]
-    fn proximity_never_grants_unlisted_peers_or_filters_direct_speech() {
-        let route = Route::Active {
-            peers: BTreeMap::from([
-                (
-                    "near".into(),
-                    Peer {
-                        gain: 35,
-                        radio_filter: Some(0),
-                    },
-                ),
-                (
-                    "radio".into(),
-                    Peer {
-                        gain: 80,
-                        radio_filter: Some(20),
-                    },
-                ),
-            ]),
-            tx_peers: BTreeMap::new(),
-            radio_effect: true,
-        };
-        assert_eq!(route.sound("near"), (35, 0));
-        assert_eq!(route.sound("radio"), (80, 20));
-        assert_eq!(route.sound("outside"), (0, 0));
-        assert!(!route.allows_transmit("outside"));
+    fn bridge_routes_keep_direct_audio_dry_and_transmit_independent() {
+        let frame: Frame = serde_json::from_value(serde_json::json!({
+            "mission": "mission", "ready": true, "direct_m": 30, "radio_m": 300,
+            "peers": {
+                "near": {"gain": 35},
+                "near_with_radio": {"gain": 35, "radio_filter": 0},
+                "ptt": {"gain": 80, "radio_filter": 20}
+            },
+            "tx_peers": {"tx_only": {"gain": 50}}
+        }))
+        .unwrap();
+        let tx_peers = frame.tx_peers.unwrap();
+        for radio_effect in [true, false] {
+            let route = Route::Active {
+                peers: frame.peers.clone(),
+                tx_peers: tx_peers.clone(),
+                radio_effect,
+            };
+            assert_eq!(route.sound("near"), (35, 0));
+            assert_eq!(route.sound("near_with_radio"), (35, 0));
+            assert_eq!(route.sound("ptt"), (80, if radio_effect { 20 } else { 0 }));
+            assert_eq!(route.sound("tx_only"), (0, 0));
+            assert!(route.allows_transmit("tx_only"));
+            assert!(!route.allows_transmit("ptt"));
+            assert!(!route.allows_transmit("outside"));
+        }
         assert!(!Route::Blocked.allows_transmit("near"));
         assert!(Route::Normal.allows_transmit("near"));
+    }
+
+    #[test]
+    fn direct_voice_uses_only_gradual_distance_gain_even_after_radio_ptt() {
+        let mut direct = Mix::default();
+        let mut with_ptt = Mix::default();
+        for _ in 0..480 {
+            assert_eq!(direct.sample(10_000, Some((80, 0))), 8_000);
+            with_ptt.sample(10_000, Some((80, 100)));
+        }
+        let first = direct.sample(10_000, Some((20, 0)));
+        assert!((2_000..8_000).contains(&first));
+        assert_eq!(with_ptt.sample(10_000, Some((20, 0))), first);
+        for _ in 0..4_800 {
+            assert_eq!(
+                with_ptt.sample(-10_000, Some((20, 0))),
+                direct.sample(-10_000, Some((20, 0)))
+            );
+        }
+        assert!((1_999..=2_001).contains(&direct.sample(10_000, Some((20, 0)))));
+    }
+
+    #[test]
+    fn radio_effect_filters_speech_without_generating_noise() {
+        let mut mix = Mix::default();
+        for _ in 0..4_800 {
+            assert_eq!(mix.sample(0, Some((100, 100))), 0);
+        }
+        // 1 kHz of speech-band input at 48 kHz, long enough for the wet mix to settle.
+        let mut peak = 0;
+        for i in 0..4_800 {
+            let input = (20_000.0 * (std::f32::consts::TAU * i as f32 / 48.0).sin()) as i16;
+            let output = mix.sample(input, Some((100, 100)));
+            peak = peak.max(output.abs());
+        }
+        assert!((3_000..12_000).contains(&peak), "radio peak was {peak}");
+        for _ in 0..4_800 {
+            mix.sample(0, Some((100, 100)));
+        }
+        assert_eq!(mix.sample(0, Some((100, 100))), 0);
+        assert_eq!(mix.sample(12_000, Some((100, 0))), 12_000);
+    }
+
+    #[test]
+    fn bypass_passes_the_first_sample_unchanged_and_forgets_proximity_state() {
+        let mut mix = Mix::default();
+        for _ in 0..480 {
+            mix.sample(24_000, Some((1, 100)));
+        }
+        assert_eq!(mix.sample(i16::MIN, None), i16::MIN);
+        assert_eq!(mix.sample(i16::MAX, None), i16::MAX);
+        assert_eq!(mix.sample(24_000, Some((50, 0))), 12_000);
+    }
+
+    #[tokio::test]
+    async fn intent_wins_over_probe_or_poll_completion() {
+        let (intent, mut desired) = watch::channel(true);
+        intent.send_replace(false);
+        assert_eq!(
+            until_intent_changes(&mut desired, std::future::ready(true)).await,
+            None
+        );
+        assert!(desired.has_changed().unwrap());
+        assert!(!*desired.borrow_and_update());
+    }
+
+    #[tokio::test]
+    async fn disarm_bypasses_armed_routes_with_a_bridge_poll_in_flight() {
+        for ready in [Some(true), Some(false), None] {
+            let config = Config::new("https://example.com", &"a".repeat(64), true).unwrap();
+            let (mut controls, integration) = integration(config);
+            let (routes, mut route) = watch::channel(Route::Normal);
+            let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let job = tokio::spawn(integration.run_with(
+                "local",
+                || std::future::ready(Some(true)),
+                move |armed| {
+                    let (reply, frame) = tokio::sync::oneshot::channel();
+                    requests.send((armed, reply)).unwrap();
+                    async move { frame.await.ok().flatten() }
+                },
+                routes,
+            ));
+            time::timeout(Duration::from_secs(3), async {
+                let frame = |ready| Frame {
+                    mission: Some("mission".to_owned()),
+                    ready,
+                    direct_m: 30,
+                    radio_m: 300,
+                    peers: Default::default(),
+                    tx_peers: Some(Default::default()),
+                    out_of_range: Vec::new(),
+                };
+                let (armed, reply) = received.recv().await.unwrap();
+                assert_eq!(armed, None);
+                assert!(reply.send(Some(frame(true))).is_ok());
+                controls
+                    .status
+                    .wait_for(|status| matches!(status, Status::Ready { .. }))
+                    .await
+                    .unwrap();
+
+                controls.intent.send_replace(true);
+                let (armed, reply) = received.recv().await.unwrap();
+                assert_eq!(armed.as_deref(), Some("mission"));
+                assert!(reply.send(ready.map(frame)).is_ok());
+                controls
+                    .status
+                    .wait_for(|status| match ready {
+                        Some(true) => matches!(status, Status::Active { .. }),
+                        Some(false) => matches!(status, Status::Paused),
+                        None => matches!(status, Status::Lost),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(route.borrow().blocks_microphone(), ready != Some(true));
+                assert_eq!(route.borrow().sound("peer"), (0, 0));
+                assert!(!route.borrow().allows_transmit("peer"));
+
+                let (armed, stale_reply) = received.recv().await.unwrap();
+                assert_eq!(armed.as_deref(), Some("mission"));
+                controls.intent.send_replace(false);
+                let (armed, _pending_reply) = received.recv().await.unwrap();
+                assert_eq!(armed, None);
+                assert!(stale_reply.send(Some(frame(true))).is_err());
+                let normal = route.borrow_and_update();
+                assert_eq!(*normal, Route::Normal);
+                assert!(!normal.blocks_microphone());
+                assert!(normal.allows_transmit("peer"));
+                assert_eq!(normal.sound("peer"), (100, 0));
+                assert!(!matches!(
+                    *controls.status.borrow(),
+                    Status::Active { .. } | Status::Paused | Status::Lost
+                ));
+            })
+            .await
+            .unwrap();
+            job.abort();
+        }
     }
 
     #[test]

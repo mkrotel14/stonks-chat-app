@@ -34,6 +34,11 @@ case ${1:?Pass build or smoke} in
     manifest=crates/stonks-app/Cargo.toml
     rustup run "$toolchain" cargo test --locked --manifest-path "$manifest" --all-targets
     rustup run "$toolchain" cargo build --locked --release --manifest-path "$manifest" --bin stonks-app
+    rm -f "$output/public-modules-verified"
+    if [[ ${VERIFY_PUBLISHED_MODULES:-} == true ]]; then
+      rustup run "$toolchain" cargo test --locked --manifest-path crates/stonks-core/Cargo.toml production_module_install_round_trip -- --ignored
+      touch "$output/public-modules-verified"
+    fi
     version=$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$manifest")
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
     readelf -h "$CARGO_TARGET_DIR/release/stonks-app" | grep 'Advanced Micro Devices X86-64'
