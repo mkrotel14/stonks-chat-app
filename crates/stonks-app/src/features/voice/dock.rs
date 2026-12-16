@@ -93,8 +93,6 @@ impl Voice {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let music = self.music_card(snapshot, images, window, cx);
-        let arma = self.arma_card(cx);
-        let arma_suppresses_music = self.arma_suppresses_music();
         let visible_call = self
             .call
             .as_ref()
@@ -157,21 +155,11 @@ impl Voice {
                 .iter()
                 .find(|channel| channel.id == call.id)?;
             (phase == VoicePhase::Connected).then(|| {
-                let mut participants = roster::participants(channel, snapshot, autumn, state);
-                if let Some(arma_core::Status::Active {
-                    proximity_players,
-                    out_of_range,
-                    ..
-                }) =
-                    call.arma.as_ref().map(|arma| arma.status.borrow().clone())
-                {
-                    roster::apply_arma_status(
-                        &mut participants,
-                        &proximity_players,
-                        &out_of_range,
-                    );
-                }
-                (call.id.clone(), participants, images)
+                (
+                    call.id.clone(),
+                    roster::participants(channel, snapshot, autumn, state),
+                    images,
+                )
             })
         });
         if let Some((_, _, images)) = focused {
@@ -488,7 +476,6 @@ impl Voice {
         });
         let music = music.or_else(|| {
             (phase == VoicePhase::Connected
-                && !arma_suppresses_music
                 && call.music.playback.active
                 && !modules::playback_available(cx))
             .then(|| {
@@ -532,14 +519,7 @@ impl Voice {
         });
         let height = if compact { 164. } else { 124. }
             + if music.is_some() { 120. } else { 0. }
-            + if has_video_preview { 100. } else { 0. }
-            + match (arma.is_some(), call.arma.as_ref()) {
-                (true, Some(arma)) if *arma.status.borrow() == super::arma_core::Status::Lost => {
-                    100.
-                }
-                (true, _) => 60.,
-                _ => 0.,
-            };
+            + if has_video_preview { 100. } else { 0. };
         let dock = if floating {
             let origin = position(height);
             dock.absolute()
@@ -587,10 +567,10 @@ impl Voice {
         } else {
             dock
         };
-        let (mut dock, music, arma) = if floating {
-            (dock.children(music).children(arma), None, None)
+        let (mut dock, music) = if floating {
+            (dock.children(music), None)
         } else {
-            (dock, music, arma)
+            (dock, music)
         };
         let voice = cx.weak_entity();
         let sounds = div().relative().child(sounds).when(sounds_open, |trigger| {
@@ -741,7 +721,6 @@ impl Voice {
                 .m(px(theme.space2))
                 .gap(px(theme.space2))
                 .children(music)
-                .children(arma)
                 .child(dock)
         })
     }

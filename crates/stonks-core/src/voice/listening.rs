@@ -8,8 +8,6 @@ use std::{
 
 use livekit::prelude::TrackSource;
 
-use super::arma;
-
 pub(super) const SOUNDBOARD_TRACK: &str = "soundboard";
 
 /// Local-only listening preferences. Clones share live settings; use one handle
@@ -28,8 +26,6 @@ struct Gains {
     screens: HashMap<String, u8>,
     microphones: HashMap<String, u8>,
     soundboard: u8,
-    music: u8,
-    arma: arma::Route,
 }
 
 impl Default for Gains {
@@ -38,39 +34,17 @@ impl Default for Gains {
             screens: HashMap::new(),
             microphones: HashMap::new(),
             soundboard: 100,
-            music: 100,
-            arma: arma::Route::Normal,
         }
     }
 }
 
 impl VoiceListeningGains {
     pub fn set_music_listening_gain(&self, percent: u8) {
-        let mut gains = self.0.write().unwrap_or_else(|error| error.into_inner());
-        gains.music = percent.min(100);
-        self.update_music(&gains);
+        self.1.store(percent.min(100), Ordering::Relaxed);
     }
 
     pub fn music_listening_gain(&self) -> u8 {
-        self.0
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .music
-    }
-
-    pub(super) fn set_arma(&self, route: arma::Route) {
-        let mut gains = self.0.write().unwrap_or_else(|error| error.into_inner());
-        gains.arma = route;
-        self.update_music(&gains);
-    }
-
-    fn update_music(&self, gains: &Gains) {
-        let music = if gains.arma.is_proximity() {
-            0
-        } else {
-            gains.music
-        };
-        self.1.store(music, Ordering::Relaxed);
+        self.1.load(Ordering::Relaxed)
     }
 
     pub(super) fn music_gain_handle(&self) -> Arc<AtomicU8> {
@@ -153,43 +127,15 @@ impl RemoteGain {
             Self::Microphone(identity) => gains.participant_microphone_gain(identity),
             Self::Screen(identity) => gains.screen_listening_gain(identity),
             Self::Soundboard => gains.soundboard_listening_gain(),
-            Self::Music => gains.1.load(Ordering::Relaxed),
+            Self::Music => gains.music_listening_gain(),
             Self::Unchanged => 100,
         }
-    }
-    pub(super) fn arma_sound(&self, gains: &VoiceListeningGains) -> Option<(u8, u8)> {
-        let Self::Microphone(identity) = self else {
-            return None;
-        };
-        let gains = gains.0.read().unwrap_or_else(|error| error.into_inner());
-        gains
-            .arma
-            .is_proximity()
-            .then(|| gains.arma.sound(identity))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn arma_bypass_restores_live_receive_without_replacing_the_gain_handle() {
-        let gains = VoiceListeningGains::default();
-        let worker = gains.clone();
-        let mic = RemoteGain::for_track("microphone", TrackSource::Microphone, "peer");
-        let music = RemoteGain::for_track("music", TrackSource::Microphone, "peer");
-        gains.set_participant_microphone_gain("peer", 60);
-        gains.set_music_listening_gain(35);
-        gains.set_arma(arma::Route::Blocked);
-        assert_eq!(mic.arma_sound(&worker), Some((0, 0)));
-        assert_eq!(music.percent(&worker), 0);
-
-        gains.set_arma(arma::Route::Normal);
-        assert_eq!(mic.arma_sound(&worker), None);
-        assert_eq!(mic.percent(&worker), 60);
-        assert_eq!(music.percent(&worker), 35);
-    }
 
     #[test]
     fn live_gains_are_isolated_by_identity_and_track_kind() {

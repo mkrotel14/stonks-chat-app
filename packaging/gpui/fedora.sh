@@ -36,6 +36,8 @@ case ${1:?Pass build or smoke} in
     rustup run "$toolchain" cargo build --locked --release --manifest-path "$manifest" --bin stonks-app
     rm -f "$output/public-modules-verified"
     if [[ ${VERIFY_PUBLISHED_MODULES:-} == true ]]; then
+      # Match the packaged runtime: Deno is shipped in a ZIP, not a tar archive.
+      "${dnf[@]}" install /usr/bin/bsdtar
       rustup run "$toolchain" cargo test --locked --manifest-path crates/stonks-core/Cargo.toml production_module_install_round_trip -- --ignored
       touch "$output/public-modules-verified"
     fi

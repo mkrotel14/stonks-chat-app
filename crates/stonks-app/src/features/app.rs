@@ -18,11 +18,7 @@ use super::auth::{AuthScreen, AuthScreenEvent};
 use super::conversation::timeline::Timeline;
 use super::server_selection::{ServerPicker, ServerPickerEvent};
 use super::shell::ShellView;
-use crate::{
-    desktop::{DeepLink, PendingDeepLink},
-    preferences::NativePreferences,
-    runtime::spawn_core,
-};
+use crate::desktop::PendingDeepLink;
 use crate::session::Session;
 use crate::shared::images::Images;
 
@@ -248,30 +244,6 @@ impl AppView {
         let Some(link) = PendingDeepLink::take(cx) else {
             return;
         };
-        if let DeepLink::ArmaClaim { bridge_url, code } = link {
-            let Some(identity) = self.session.read(cx).snapshot.as_ref()
-                .map(|snapshot| snapshot.current_user.id.clone()) else {
-                let _ = window.prompt(PromptLevel::Warning, "Sign in to Stonks before using this Arma pairing link.", None,
-                    &[PromptButton::cancel(t("common.close"))], cx);
-                return;
-            };
-            let path = cx.global::<NativePreferences>().path.clone();
-            let radio_effect = stonks_core::voice::arma::Config::load(&path)
-                .is_none_or(|config| config.radio_effect());
-            cx.spawn(async move |this, cx| {
-                let result = spawn_core(async move {
-                    let token = stonks_core::voice::arma::claim_token(&bridge_url, &code, &identity).await?;
-                    let config = stonks_core::voice::arma::Config::new(&bridge_url, &token, radio_effect)
-                        .ok_or_else(|| "The bridge returned invalid pairing details".to_owned())?;
-                    config.save(&path).map_err(|_| "Could not save Arma pairing details".to_owned())
-                }).await;
-                match result {
-                    Ok(()) => { let _ = this.update(cx, |_, cx| crate::features::settings::modules::register_arma_pairing(cx)); }
-                    Err(error) => eprintln!("Arma pairing link failed: {error}"),
-                }
-            }).detach();
-            return;
-        }
         let result = match link.navigation_path() {
             Some(path) => self.shell.update(cx, |shell, cx| {
                 shell

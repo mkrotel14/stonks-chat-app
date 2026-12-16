@@ -27,12 +27,6 @@ Type: files; Name: "{app}\resources\media\deno.exe"
 [Icons]
 Name: "{userprograms}\Stonks Chat (GPUI)"; Filename: "{app}\stonks-app.exe"; WorkingDir: "{app}"
 
-[Registry]
-Root: HKCU; Subkey: "Software\Classes\stonks"; ValueType: string; ValueName: ""; ValueData: "URL:Stonks Protocol"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\stonks"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\stonks\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\stonks-app.exe,0"
-Root: HKCU; Subkey: "Software\Classes\stonks\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\stonks-app.exe"" ""%1"""
-
 [Run]
 Filename: "{app}\stonks-app.exe"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: IsUpdate
 

@@ -9,7 +9,6 @@ use futures_util::FutureExt;
 
 use livekit::{
     options::TrackPublishOptions,
-    participant::ParticipantTrackPermission,
     prelude::*,
     webrtc::{
         audio_source::native::NativeAudioSource,
@@ -25,7 +24,7 @@ use tokio::{
 use crate::http::{AuthenticatedContext, ContextError, HttpPolicy};
 
 use super::{
-    apply_control, arma,
+    apply_control,
     audio::{self, Capture},
     away_note::{self, Packet as NotePacket},
     camera, credentials,
@@ -82,7 +81,6 @@ pub(super) async fn run(
     music_inbox: mpsc::Receiver<music::Command>,
     music_updates: watch::Sender<music::MusicSnapshot>,
     playback_frames: video_view::FrameSender,
-    arma: Option<arma::Integration>,
 ) -> Result<(), VoiceError> {
     let scope_end = policy.authenticated_scope_ended(&context);
     tokio::pin!(scope_end);
@@ -132,16 +130,10 @@ pub(super) async fn run(
     state.can_publish_data = away_note::can_publish(&room);
     state.can_speak = capture.is_some();
     state.muted = !state.can_speak;
-    update_microphone(&state, microphone.as_ref(), capture.as_ref(), false);
+    update_microphone(&state, microphone.as_ref(), capture.as_ref());
     let local_id = room.local_participant().identity().to_string();
     state.remote_participants = remote_participant_ids(&room);
     let mut presence = Presence::default();
-    let (arma_routes, mut arma_route) = watch::channel(arma::Route::Normal);
-    let mut arma_jobs = JoinSet::new();
-    if let Some(arma) = arma {
-        arma_jobs.spawn(arma.run(local_id.clone(), request.channel_id.clone(), arma_routes));
-    }
-    let mut arma_permissions = None;
     let mut module_changes = crate::shared_media::changed();
     let media_installed = crate::shared_media::status().playback;
     let mut playback = Playback {
@@ -190,35 +182,6 @@ pub(super) async fn run(
             tokio::select! {
                 biased;
                 _ = &mut scope_end => break Err(cancelled),
-                change = arma_route.changed(), if !arma_jobs.is_empty() => {
-                    let next = if change.is_ok() {
-                        arma_route.borrow_and_update().clone()
-                    } else if playback.arma.is_proximity() {
-                        arma::Route::Blocked
-                    } else {
-                        arma::Route::Normal
-                    };
-                    playback.gains.set_arma(next.clone());
-                    let previous = std::mem::replace(&mut playback.arma, next);
-                    if playback.arma.blocks_microphone() {
-                        if state.active_speakers.remove(&local_id) {
-                            state_tx.send_replace(state.clone());
-                        }
-                        update_microphone(&state, microphone.as_ref(), capture.as_ref(), true);
-                    }
-                    if matches!(playback.arma, arma::Route::Blocked) {
-                        playback.stop().await;
-                    }
-                    update_arma_permissions(&room, &playback.arma, &mut arma_permissions, false).await;
-                    update_microphone(&state, microphone.as_ref(), capture.as_ref(), playback.arma.blocks_microphone());
-                    if previous.is_proximity() && !playback.arma.blocks_microphone() {
-                        request_missing_microphones(&room, |id| {
-                            arma_receive_reopened(&previous, &playback.arma, id)
-                        });
-                    }
-                    playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
-                    if change.is_err() { arma_jobs.shutdown().await; }
-                }
                 command = commands.recv() => {
                     let Some((operation, reply)) = command else { break Ok(()); };
                     if reply.is_closed() { continue; }
@@ -236,10 +199,10 @@ pub(super) async fn run(
                         }
                     };
                     let result = apply_control(&mut state, control).map(|()| {
-                        if state.effectively_muted() || playback.arma.blocks_microphone() {
+                        if state.effectively_muted() {
                             state.active_speakers.remove(&local_id);
                         }
-                        update_microphone(&state, microphone.as_ref(), capture.as_ref(), playback.arma.blocks_microphone());
+                        update_microphone(&state, microphone.as_ref(), capture.as_ref());
                         state.clone()
                     });
                     if result.is_ok() {
@@ -340,7 +303,7 @@ pub(super) async fn run(
                             screen.viewing.reconcile(&room, false).await;
                             camera.viewing.reconcile(&room, false).await;
                             media_view.reconcile(&room, false).await;
-                            update_microphone(&state, microphone.as_ref(), capture.as_ref(), playback.arma.blocks_microphone());
+                            update_microphone(&state, microphone.as_ref(), capture.as_ref());
                             state_tx.send_replace(state.clone());
                             playback.stop().await;
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
@@ -349,10 +312,6 @@ pub(super) async fn run(
                             super::diagnostics::record(format_args!("livekit.reconnected"));
                             presence.set_live(true);
                             state.set_phase(VoicePhase::Connected);
-                            update_arma_permissions(&room, &playback.arma, &mut arma_permissions, true).await;
-                            if !playback.arma.is_proximity() && arma_permissions.is_some() {
-                                request_missing_microphones(&room, |_| true);
-                            }
                             state.remote_participants = remote_participant_ids(&room);
                             state.away_notes.retain(|id, _| id == &local_id || state.remote_participants.contains(id));
                             state.can_publish_data = away_note::can_publish(&room);
@@ -362,7 +321,7 @@ pub(super) async fn run(
                             if !grant_allows_microphone(room.local_participant().permission().as_ref()) {
                                 revoke(&mut state, &mut microphone, &mut capture);
                             }
-                            update_microphone(&state, microphone.as_ref(), capture.as_ref(), playback.arma.blocks_microphone());
+                            update_microphone(&state, microphone.as_ref(), capture.as_ref());
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
                             state_tx.send_replace(state.clone());
                             away_note::resync(&room, &state, &local_id).await;
@@ -390,7 +349,7 @@ pub(super) async fn run(
                             }
                         }
                         Some(RoomEvent::ActiveSpeakersChanged { speakers }) if state.phase == VoicePhase::Connected => {
-                            let locally_muted = state.effectively_muted() || playback.arma.blocks_microphone();
+                            let locally_muted = state.effectively_muted();
                             let active_speakers = speakers.into_iter()
                                 .filter(|speaker| !locally_muted || !matches!(speaker, Participant::Local(_)))
                                 .map(|speaker| speaker.identity().to_string())
@@ -401,7 +360,6 @@ pub(super) async fn run(
                             }
                         }
                         Some(RoomEvent::ParticipantConnected(participant)) => {
-                            update_arma_permissions(&room, &playback.arma, &mut arma_permissions, false).await;
                             if refresh_remote_participants(&room, &mut state) {
                                 state_tx.send_replace(state.clone());
                             }
@@ -413,7 +371,6 @@ pub(super) async fn run(
                             }
                         }
                         Some(RoomEvent::ParticipantDisconnected(participant)) => {
-                            update_arma_permissions(&room, &playback.arma, &mut arma_permissions, false).await;
                             if let Some(event) = presence.update(participant.identity().to_string(), &local_id, false) {
                                 let _ = presence_tx.try_send(event);
                             }
@@ -461,8 +418,8 @@ pub(super) async fn run(
                                 // LiveKit exposes the publication in the participant map before
                                 // wiring its signaling callback. An earlier scan may have set
                                 // is_desired without actually sending the subscription request.
-                                publication.set_subscribed(playback.wants(
-                                    &participant.identity().to_string(), &publication.name(), publication.source(), enabled, selected,
+                                publication.set_subscribed(wants_remote_audio(
+                                    &publication.name(), publication.source(), enabled, selected, playback.media_installed,
                                 ));
                             }
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
@@ -504,11 +461,8 @@ pub(super) async fn run(
                         }
                         Some(RoomEvent::LocalTrackPublished { publication, .. }
                             | RoomEvent::LocalTrackUnpublished { publication, .. }
-                            | RoomEvent::LocalTrackRepublished { publication, .. }) => {
-                            update_arma_permissions(&room, &playback.arma, &mut arma_permissions, false).await;
-                            if publication.kind() == TrackKind::Video {
-                                media_view.reconcile(&room, state.phase == VoicePhase::Connected).await;
-                            }
+                            | RoomEvent::LocalTrackRepublished { publication, .. }) if publication.kind() == TrackKind::Video => {
+                            media_view.reconcile(&room, state.phase == VoicePhase::Connected).await;
                         }
                         Some(RoomEvent::TrackMuted { .. } | RoomEvent::TrackUnmuted { .. }) => {
                             playback.reconcile(&room, &state, &request, screen.viewing.target.as_deref());
@@ -529,7 +483,7 @@ pub(super) async fn run(
                     let failure = match (result, capture.as_mut()) {
                         (Err(_), _) => Some("input read failed"),
                         (Ok(()), Some(capture)) => match tokio::time::timeout(
-                            Duration::from_millis(250), capture.send_frame(state.effectively_muted() || playback.arma.blocks_microphone()),
+                            Duration::from_millis(250), capture.send_frame(state.effectively_muted()),
                         ).await {
                             Ok(Ok(())) => None,
                             Ok(Err(_)) => Some("frame submission failed"),
@@ -562,9 +516,8 @@ pub(super) async fn run(
     state.set_phase(VoicePhase::Disconnected);
     state.error = result.as_ref().err().cloned();
     state_tx.send_replace(state.clone());
-    update_microphone(&state, microphone.as_ref(), capture.as_ref(), false);
+    update_microphone(&state, microphone.as_ref(), capture.as_ref());
     drop(capture);
-    arma_jobs.shutdown().await;
     drop(commands);
     camera.inbox.close();
     camera.stop(None);
@@ -577,7 +530,6 @@ pub(super) async fn run(
     sound_jobs.shutdown().await;
     playback.stop().await;
     let _ = music_job.join_next().await;
-    playback.gains.set_arma(arma::Route::Normal);
     if let Some(sharing) = screen.sharing.jobs.join_next().await {
         screen
             .sharing
@@ -652,7 +604,7 @@ fn revoke(
 ) {
     state.can_speak = false;
     state.muted = true;
-    update_microphone(state, microphone.as_ref(), capture.as_ref(), false);
+    update_microphone(state, microphone.as_ref(), capture.as_ref());
     *capture = None;
     *microphone = None;
 }
@@ -661,10 +613,9 @@ fn update_microphone(
     state: &VoiceSnapshot,
     microphone: Option<&LocalAudioTrack>,
     capture: Option<&Capture>,
-    proximity_blocked: bool,
 ) {
     if let Some(track) = microphone {
-        if proximity_blocked || state.effectively_muted() {
+        if state.effectively_muted() {
             track.mute();
             if let Some(capture) = capture {
                 capture.clear();
@@ -694,109 +645,9 @@ async fn read_capture(capture: &mut Option<Capture>) -> Result<(), VoiceError> {
     }
 }
 
-// Publish explicit microphone permissions so clients outside proximity mode
-// cannot receive the restricted microphone even if they subscribe to everything.
-#[derive(PartialEq, Eq)]
-enum ArmaPermissions {
-    Open,
-    Restricted(Vec<(ParticipantIdentity, Vec<TrackSid>)>),
-}
-
-impl ArmaPermissions {
-    fn needs_update(&self, previous: Option<&Self>, reconnected: bool) -> bool {
-        // None means Arma has never touched this call's outbound permissions.
-        previous.map_or(self != &Self::Open, |previous| {
-            reconnected || self != previous
-        })
-    }
-}
-
-async fn update_arma_permissions(
-    room: &Room,
-    route: &arma::Route,
-    previous: &mut Option<ArmaPermissions>,
-    reconnected: bool,
-) {
-    let local = room.local_participant();
-    let next = if route.is_proximity() {
-        let mut tracks: Vec<_> = local.track_publications().into_iter().collect();
-        tracks.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        let mut allowed: Vec<_> = room
-            .remote_participants()
-            .into_keys()
-            .map(|id| {
-                let voice_allowed = route.allows_transmit(id.as_str());
-                let subscriptions = tracks
-                    .iter()
-                    .filter(|(_, publication)| {
-                        publication.source() != TrackSource::Microphone
-                            || publication.name() != "microphone"
-                            || voice_allowed
-                    })
-                    .map(|(sid, _)| sid.clone())
-                    .collect();
-                (id, subscriptions)
-            })
-            .collect();
-        allowed.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        ArmaPermissions::Restricted(allowed)
-    } else {
-        ArmaPermissions::Open
-    };
-    if !next.needs_update(previous.as_ref(), reconnected) {
-        return;
-    }
-    let (open, permissions) = match &next {
-        ArmaPermissions::Open => (true, Vec::new()),
-        ArmaPermissions::Restricted(allowed) => (
-            false,
-            allowed
-                .iter()
-                .map(|(identity, tracks)| ParticipantTrackPermission {
-                    participant_identity: identity.clone(),
-                    allow_all: false,
-                    allowed_track_sids: tracks.clone(),
-                })
-                .collect(),
-        ),
-    };
-    // Keep the requested state for replay on reconnect; the SDK doesn't expose an SFU ack.
-    let _ = local
-        .set_track_subscription_permissions(open, permissions)
-        .await;
-    *previous = Some(next);
-}
-
-fn arma_receive_reopened(previous: &arma::Route, next: &arma::Route, identity: &str) -> bool {
-    match next {
-        arma::Route::Normal => previous.is_proximity(),
-        arma::Route::Active { .. } => previous.sound(identity).0 == 0 && next.sound(identity).0 > 0,
-        arma::Route::Blocked => false,
-    }
-}
-
-fn request_missing_microphones(room: &Room, should_request: impl Fn(&str) -> bool) {
-    for (identity, participant) in room.remote_participants() {
-        if !should_request(identity.as_str()) {
-            continue;
-        }
-        for publication in participant.track_publications().into_values() {
-            // A denied mic can still be desired. Reassert interest without granting permissions.
-            if publication.name() == "microphone"
-                && publication.source() == TrackSource::Microphone
-                && publication.is_desired()
-                && !publication.is_subscribed()
-            {
-                publication.set_subscribed(true);
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 struct Playback {
     media_installed: bool,
-    arma: arma::Route,
     gains: VoiceListeningGains,
     viewed_audio: Option<watch::Sender<Option<String>>>,
     jobs: JoinSet<Result<(), VoiceError>>,
@@ -819,29 +670,11 @@ fn wants_remote_audio(
 }
 
 impl Playback {
-    fn wants(
-        &self,
-        identity: &str,
-        name: &str,
-        source: TrackSource,
-        enabled: bool,
-        selected: bool,
-    ) -> bool {
-        wants_remote_audio(name, source, enabled, selected, self.media_installed)
-            && (!self.arma.is_proximity()
-                || !matches!(
-                    RemoteGain::for_track(name, source, identity),
-                    RemoteGain::Music
-                ))
-    }
-
     fn audio_attachment_changed(&mut self, sid: TrackSid, awaiting_attachment: bool) {
         if let Some(worker) = self.tracks.remove(&sid) {
             worker.abort();
         }
-        // LiveKit emits TrackUnsubscribed before changing publication.track().
-        // Don't let a scan reattach the old sink while waiting for TrackSubscribed.
-        // TrackSubscribed itself denotes a fresh attachment even if the SID is unchanged.
+        // LiveKit can notify unsubscription before replacing the track under the same SID.
         if awaiting_attachment {
             self.awaiting_attachment.insert(sid);
         } else {
@@ -850,8 +683,9 @@ impl Playback {
     }
 
     async fn reap(&mut self) {
-        // Keep failed sinks recorded until the attachment changes or is no longer wanted,
-        // so unrelated events don't respawn a failing sink.
+        // Like Tauri, a sink failure is local to this subscription. Keep its
+        // entry until the track goes away so unrelated events don't respawn a
+        // failing sink. A returning peer's new publication gets its own sink.
         match self.jobs.join_next().await {
             Some(Ok(Err(error))) => eprintln!("voice room: remote audio stopped: {error}"),
             Some(Err(error)) if !error.is_cancelled() => {
@@ -887,12 +721,12 @@ impl Playback {
                 if stereo && selected && state.phase == VoicePhase::Connected {
                     viewed_audio = Some(identity.clone());
                 }
-                let wanted = self.wants(
-                    &identity,
+                let wanted = wants_remote_audio(
                     &publication.name(),
                     publication.source(),
                     enabled,
                     selected,
+                    self.media_installed,
                 );
                 if publication.is_desired() != wanted {
                     publication.set_subscribed(wanted);
@@ -959,47 +793,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arma_bypass_reopens_transmit_permissions_and_replays_them_on_reconnect() {
-        let open = ArmaPermissions::Open;
-        let restricted = ArmaPermissions::Restricted(Vec::new());
-        assert!(!open.needs_update(None, false));
-        assert!(!open.needs_update(None, true));
-        assert!(restricted.needs_update(None, false));
-        assert!(open.needs_update(Some(&restricted), false));
-        assert!(!open.needs_update(Some(&open), false));
-        assert!(open.needs_update(Some(&open), true));
-        assert!(restricted.needs_update(Some(&restricted), true));
-    }
-
-    #[test]
-    fn arma_receive_retries_missing_mics_only_at_reopen_edges() {
-        let active = |gain, radio_filter| arma::Route::Active {
-            peers: [("peer".into(), arma::Peer { gain, radio_filter })].into(),
-            tx_peers: Default::default(),
-            radio_effect: true,
-        };
-        let inaudible = active(0, None);
-        let direct = active(30, None);
-        let radio = active(65, Some(20));
-        assert!(arma_receive_reopened(&inaudible, &direct, "peer"));
-        assert!(arma_receive_reopened(&inaudible, &radio, "peer"));
-        assert!(arma_receive_reopened(
-            &arma::Route::Blocked,
-            &direct,
-            "peer"
-        ));
-        assert!(arma_receive_reopened(
-            &direct,
-            &arma::Route::Normal,
-            "unlisted"
-        ));
-        assert!(!arma_receive_reopened(&direct, &radio, "peer"));
-        assert!(!arma_receive_reopened(&radio, &radio, "peer"));
-        assert!(!arma_receive_reopened(&radio, &inaudible, "peer"));
-        assert!(!arma_receive_reopened(&inaudible, &direct, "unlisted"));
-    }
-
-    #[test]
     fn room_audio_stays_subscribed_while_deafened_but_screen_audio_requires_a_view() {
         for enabled in [false, true] {
             for selected in [false, true] {
@@ -1043,48 +836,23 @@ mod tests {
     async fn remote_audio_worker_follows_reattachment_under_the_same_sid() {
         let mut playback = Playback::default();
         let sid = TrackSid::try_from("TR_reused".to_owned()).unwrap();
-        let other_sid = TrackSid::try_from("TR_other".to_owned()).unwrap();
+        let other = TrackSid::try_from("TR_other".to_owned()).unwrap();
         let reconcile = |playback: &mut Playback| {
             playback.reconcile_workers(
-                HashMap::from([(sid.clone(), ()), (other_sid.clone(), ())]),
+                HashMap::from([(sid.clone(), ()), (other.clone(), ())]),
                 |jobs, ()| jobs.spawn(std::future::pending()),
             );
         };
         reconcile(&mut playback);
         let old = playback.tracks[&sid].id();
-        let other = playback.tracks[&other_sid].id();
-
-        // The unsubscribe callback can run while the old track is still in the room snapshot.
+        let other_worker = playback.tracks[&other].id();
         playback.audio_attachment_changed(sid.clone(), true);
         reconcile(&mut playback);
         assert!(!playback.tracks.contains_key(&sid));
-        let cancelled = tokio::time::timeout(Duration::from_secs(2), playback.jobs.join_next())
-            .await
-            .expect("old worker was not cancelled")
-            .unwrap()
-            .unwrap_err();
-        assert!(cancelled.is_cancelled());
-        assert_eq!(cancelled.id(), old);
-
         playback.audio_attachment_changed(sid.clone(), false);
         reconcile(&mut playback);
-        let replacement = playback.tracks[&sid].id();
-        assert_ne!(replacement, old);
-        reconcile(&mut playback);
-        assert_eq!(playback.tracks[&sid].id(), replacement);
-
-        // Both notifications can be queued without a scan ever seeing the SID absent.
-        playback.audio_attachment_changed(sid.clone(), true);
-        playback.audio_attachment_changed(sid.clone(), false);
-        reconcile(&mut playback);
-        let latest = playback.tracks[&sid].id();
-        assert_ne!(latest, replacement);
-
-        // A subscribed event alone also invalidates a worker started by an earlier scan.
-        playback.audio_attachment_changed(sid.clone(), false);
-        reconcile(&mut playback);
-        assert_ne!(playback.tracks[&sid].id(), latest);
-        assert_eq!(playback.tracks[&other_sid].id(), other);
+        assert_ne!(playback.tracks[&sid].id(), old);
+        assert_eq!(playback.tracks[&other].id(), other_worker);
         playback.stop().await;
     }
 

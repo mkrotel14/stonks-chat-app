@@ -1,5 +1,4 @@
 //! Native Stoat voice transport with PipeWire on Linux and WASAPI on Windows.
-pub mod arma;
 #[cfg_attr(target_os = "windows", path = "windows_audio.rs")]
 mod audio;
 mod away_note;
@@ -229,19 +228,9 @@ impl VoiceSession {
     /// Join with shared local gains, including settings for the first join-cue frame.
     pub async fn join_with_listening_gains(
         policy: Arc<HttpPolicy>,
-        request: VoiceJoinRequest,
-        join_sound: Option<JoinSoundOptions>,
-        listening_gains: VoiceListeningGains,
-    ) -> Result<Self, VoiceError> {
-        Self::join_with_arma(policy, request, join_sound, listening_gains, None).await
-    }
-
-    pub async fn join_with_arma(
-        policy: Arc<HttpPolicy>,
         mut request: VoiceJoinRequest,
         join_sound: Option<JoinSoundOptions>,
         listening_gains: VoiceListeningGains,
-        arma: Option<arma::Integration>,
     ) -> Result<Self, VoiceError> {
         request.channel_id = request.channel_id.trim().to_owned();
         if request.channel_id.is_empty() {
@@ -318,7 +307,6 @@ impl VoiceSession {
             music_inbox,
             music_updates,
             playback_frames_tx,
-            arma,
         ));
         ready.await.map_err(|_| VoiceError::Disconnected)??;
         Ok(Self {

@@ -34,8 +34,6 @@ pub struct Participant {
     muted: bool,
     deafened: bool,
     away_note: Option<String>,
-    out_of_range: bool,
-    arma_proximity: bool,
 }
 
 pub fn participants(
@@ -117,8 +115,6 @@ pub fn participants(
                 camera: entry.is_some_and(|entry| entry.camera),
                 speaking,
                 away_note,
-                out_of_range: false,
-                arma_proximity: false,
                 muted: local.map_or_else(
                     || entry.is_some_and(|entry| entry.is_publishing == Some(false)),
                     VoiceSnapshot::effectively_muted,
@@ -128,17 +124,6 @@ pub fn participants(
             }
         })
         .collect()
-}
-
-pub(super) fn apply_arma_status(
-    participants: &mut [Participant],
-    proximity_players: &std::collections::BTreeSet<String>,
-    out_of_range: &std::collections::BTreeSet<String>,
-) {
-    for participant in participants {
-        participant.arma_proximity = proximity_players.contains(&participant.id);
-        participant.out_of_range = out_of_range.contains(&participant.id);
-    }
 }
 
 fn is_connected_roster(state: Option<&VoiceSnapshot>, channel: &str) -> bool {
@@ -271,8 +256,6 @@ pub fn render(
                     live || entry.camera
                         || entry.muted
                         || entry.deafened
-                        || entry.out_of_range
-                        || entry.arma_proximity
                         || entry.away_note.is_some(),
                     |row| {
                         row.child(
@@ -400,22 +383,6 @@ pub fn render(
                                         "voice.deafened",
                                         Icon::HeadphonesOff,
                                         theme.text_muted,
-                                    ))
-                                })
-                                .when(entry.arma_proximity && !entry.out_of_range, |badges| {
-                                    badges.child(badge(
-                                        "arma-proximity-active",
-                                        "voice.arma.active",
-                                        Icon::RailVoice,
-                                        theme.success_text,
-                                    ))
-                                })
-                                .when(entry.out_of_range, |badges| {
-                                    badges.child(badge(
-                                        "arma-out-of-range",
-                                        "voice.arma.outOfRange",
-                                        Icon::RailVoice,
-                                        theme.warning,
                                     ))
                                 }),
                         )
