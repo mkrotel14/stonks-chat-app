@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use url::Url;
 
+mod channel_order;
 mod mutations;
+pub use channel_order::{delete_category, move_channel, ChannelDropTarget, ChannelMove};
 pub use mutations::*;
 
 pub const SYSTEM_EVENTS: [&str; 4] = ["user_joined", "user_left", "user_kicked", "user_banned"];

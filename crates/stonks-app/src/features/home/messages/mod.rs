@@ -1,6 +1,9 @@
 //! Home conversation list and its desktop rail shortcuts.
 mod group;
 mod pins;
+mod rail_order;
+
+pub(in crate::features) use rail_order::{move_rail_item, Insertion, RailSection};
 
 use crate::features::shell::ShellView;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,6 +26,8 @@ pub(in crate::features) struct Messages {
     pinned: Option<pins::Pins>,
     pin_task: Option<Task<()>>,
     pin_error: Option<&'static str>,
+    rail_order: Option<rail_order::RailOrder>,
+    rail_order_task: Option<Task<()>>,
     group: Option<group::Group>,
 }
 
@@ -102,6 +107,23 @@ impl Messages {
     pub(in crate::features) fn pinned(&self, id: &str) -> bool {
         self.pinned.as_ref().is_some_and(|pins| pins.contains(id))
     }
+
+    pub(in crate::features) fn rail_reorder_scope(&self) -> Option<&(String, String)> {
+        self.scope
+            .as_ref()
+            .filter(|_| self.rail_order.is_some() && self.rail_order_task.is_none())
+    }
+
+    pub(in crate::features) fn arrange_rail<T>(
+        &self,
+        section: RailSection,
+        items: &mut [T],
+        id: impl Fn(&T) -> &str,
+    ) {
+        if let Some(order) = &self.rail_order {
+            order.arrange(section, items, id);
+        }
+    }
 }
 
 impl ShellView {
@@ -125,7 +147,51 @@ impl ShellView {
                 ..Default::default()
             };
             self.update_home_pins(None, cx);
+            self.update_rail_order(None, cx);
         }
+    }
+
+    pub(in crate::features) fn update_rail_order(
+        &mut self,
+        change: Option<(RailSection, Vec<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.home_messages.scope.clone() else {
+            return;
+        };
+        let Some(path) = cx
+            .try_global::<crate::preferences::NativePreferences>()
+            .map(|prefs| prefs.path.with_file_name("rail-order.json"))
+        else {
+            return;
+        };
+        if self.home_messages.rail_order_task.is_some() {
+            return;
+        }
+        let saving = change.is_some();
+        self.home_messages.rail_order_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match change {
+                        Some((section, ids)) => rail_order::write(&path, &scope, section, ids),
+                        None => rail_order::read(&path, &scope),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.home_messages.rail_order_task = None;
+                match result {
+                    Ok(order) => this.home_messages.rail_order = Some(order),
+                    Err(error) => {
+                        let action = if saving { "save" } else { "load" };
+                        eprintln!("Could not {action} the rail order: {}", error.kind());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn update_home_pins(&mut self, toggle: Option<String>, cx: &mut Context<Self>) {

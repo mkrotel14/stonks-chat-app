@@ -278,6 +278,7 @@ impl Render for ShellView {
             Some(
                 div()
                     .w(px(sidebar_width))
+                    .h_full()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()

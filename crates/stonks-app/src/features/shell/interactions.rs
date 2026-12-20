@@ -18,6 +18,7 @@ pub(super) enum MenuAction {
         account: AuthenticatedContext,
         kind: CreationKind,
     },
+    DeleteCategory(super::navigation::CategoryDeletion),
     ChannelSettings(String),
     ChannelDanger(String, ChannelDanger),
     Invite(String),
@@ -48,6 +49,7 @@ impl ShellView {
                 account,
                 kind,
             } => self.open_sidebar_creation(server, account, kind, window, cx),
+            MenuAction::DeleteCategory(deletion) => deletion.confirm(window, cx),
             MenuAction::ChannelSettings(channel) => {
                 self.open_channel_settings(channel, None, window, cx)
             }
