@@ -107,6 +107,11 @@ fn allowed(path: &Path) -> bool {
 }
 
 pub(super) fn app_data_directory() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())?;
+    #[cfg(not(target_os = "windows"))]
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
